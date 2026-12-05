@@ -21,7 +21,7 @@ if [ "$MODE" = "all" ] || [ "$MODE" = "--flutter-only" ]; then
   flutter pub get
   flutter build ios --release --no-codesign
   RUNNER_BIN="build/ios/iphoneos/Runner.app/Runner"
-  if ! nm -gU "$RUNNER_BIN" | grep -q "frb_get_rust_content_hash"; then
+  if ! nm -gU "$RUNNER_BIN" | grep "frb_get_rust_content_hash" >/dev/null; then
     echo "ERROR: Rust FFI symbols (frb_*) were stripped from $RUNNER_BIN!" >&2
     exit 1
   fi
