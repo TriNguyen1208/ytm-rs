@@ -8,6 +8,8 @@
 use std::sync::Mutex;
 
 pub use ytm_core::link::parse_jam as parse;
+#[cfg(any(windows, target_os = "linux"))]
+use crate::jam::normalize_code as normalize;
 
 static PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// A plain later launch asked for the window (see `forward_show`).
