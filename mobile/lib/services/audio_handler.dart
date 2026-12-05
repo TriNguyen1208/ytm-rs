@@ -22,6 +22,10 @@ class _CachedStream {
 
 class YtmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   final AudioPlayer _player = AudioPlayer(
+    // Send User-Agent natively via AVURLAssetHTTPUserAgentKey on iOS (and ExoPlayer on Android)
+    // instead of just_audio's local Dart HTTP proxy, which corrupts gzipped HLS .m3u8 manifests
+    // (NSURLErrorCannotDecodeRawData -1015) and adds proxy overhead to every audio byte.
+    useProxyForRequestHeaders: false,
     audioLoadConfiguration: const AudioLoadConfiguration(
       darwinLoadControl: DarwinLoadControl(
         automaticallyWaitsToMinimizeStalling: true,
