@@ -79,7 +79,22 @@ impl MobileCore {
             return HashMap::new();
         };
         let mut map: HashMap<String, DownloadedEntry> = serde_json::from_slice(&bytes).unwrap_or_default();
-        map.retain(|_, entry| Path::new(&entry.file_path).exists());
+        let before = map.len();
+        map.retain(|_, entry| {
+            let p = Path::new(&entry.file_path);
+            if is_valid_downloaded_file(p) {
+                true
+            } else {
+                // Clean up corrupt/partial files (e.g. .m3u8 text accidentally saved as .m4a).
+                let _ = std::fs::remove_file(p);
+                false
+            }
+        });
+        if map.len() != before
+            && let Ok(cleaned) = serde_json::to_vec_pretty(&map)
+        {
+            let _ = std::fs::write(Self::downloads_index(data_dir), cleaned);
+        }
         map
     }
 
@@ -559,17 +574,32 @@ pub async fn init_app(data_dir: String, language: Option<String>) -> anyhow::Res
     let dir = PathBuf::from(data_dir);
     let mobile = Arc::new(MobileCore::new(dir, language)?);
     let _ = CORE.set(mobile.clone());
-    // Ensure visitor data & solver warm-up happen without blocking startup.
+    // Ensure visitor data, cookie rotation, and solver warm-up run in the background
+    // without blocking startup. Google revokes sessions that never rotate cookies
+    // (__Secure-1PSIDTS / SIDCC), so mirror desktop's 10-minute RotateCookies loop.
     let api = mobile.api.clone();
     let http = mobile.http.clone();
     let jsc = mobile.jsc.clone();
     rt().spawn(async move {
         let _ = api.visitor_data(false).await;
-        api.ensure_visitor().await;
-        if let Some(session) = api.account()
-            && matches!(session.is_premium(&http).await, Ok(true))
-        {
-            let _ = jsc.warm(&http).await;
+        if let Some(session) = api.account() {
+            api.ensure_visitor().await;
+            if let Err(e) = api.rotate().await {
+                log::info!("initial cookie rotation skipped/failed: {e:#}");
+            }
+            if matches!(session.is_premium(&http).await, Ok(true)) {
+                let _ = jsc.warm(&http).await;
+            }
+        }
+        const ROTATE_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+        loop {
+            tokio::time::sleep(ROTATE_EVERY).await;
+            if api.account().is_some() {
+                api.ensure_visitor().await;
+                if let Err(e) = api.rotate().await {
+                    log::info!("periodic cookie rotation failed: {e:#}");
+                }
+            }
         }
     });
     Ok(())
@@ -1066,19 +1096,12 @@ pub async fn report_playback(video_id: String) -> anyhow::Result<()> {
 pub async fn download_track(track: TrackDto, prefer_opus: bool) -> anyhow::Result<DownloadedTrackDto> {
     let c = core()?.clone();
     run_on_rt(async move {
-        let resolved = playback::resolve_audio_stream(&c.api, &c.http, &c.jsc, &track.id, prefer_opus).await?;
+        let resolved = playback::resolve_download_stream(&c.api, &c.http, &c.jsc, &track.id, prefer_opus).await?;
         let ext = if resolved.is_opus { "webm" } else { "m4a" };
         let dest = c.data_dir.join("downloads").join(format!("{}.{}", sanitize_id(&track.id), ext));
         let tmp = dest.with_extension(format!("{ext}.part"));
 
-        let resp = c
-            .http
-            .get(&resolved.url)
-            .header("User-Agent", &resolved.user_agent)
-            .send()
-            .await?
-            .error_for_status()?;
-        let bytes = resp.bytes().await?;
+        let bytes = playback::download_audio_bytes(&c.http, &resolved).await?;
         std::fs::write(&tmp, &bytes)?;
         std::fs::rename(&tmp, &dest)?;
 
@@ -1110,7 +1133,7 @@ pub fn get_downloaded_tracks() -> anyhow::Result<Vec<DownloadedTrackDto>> {
     let guard = c.downloads.lock().unwrap();
     let mut items: Vec<DownloadedTrackDto> = guard
         .values()
-        .filter(|e| Path::new(&e.file_path).exists())
+        .filter(|e| is_valid_downloaded_file(Path::new(&e.file_path)))
         .map(|e| DownloadedTrackDto {
             track: e.track.clone(),
             file_path: e.file_path.clone(),
@@ -1128,7 +1151,7 @@ pub fn get_downloaded_track_path(video_id: String) -> Option<String> {
     let guard = c.downloads.lock().unwrap();
     guard
         .get(&video_id)
-        .filter(|e| Path::new(&e.file_path).exists())
+        .filter(|e| is_valid_downloaded_file(Path::new(&e.file_path)))
         .map(|e| e.file_path.clone())
 }
 
@@ -1167,6 +1190,28 @@ pub fn pick_best_thumbnail(thumbs: Vec<ThumbDto>, min_px: u32) -> Option<String>
     model::pick(&converted, min_px).map(|u| model::sized(u, min_px))
 }
 
+fn is_valid_downloaded_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() < 1024 {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 16];
+    let Ok(n) = f.read(&mut head) else {
+        return false;
+    };
+    let slice = &head[..n];
+    !slice.starts_with(b"#EXTM3U")
+        && !slice.starts_with(b"<!DOCTYPE")
+        && !slice.starts_with(b"<html")
+        && !slice.starts_with(b"<HTML")
+}
+
 fn sanitize_id(id: &str) -> String {
     id.chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
@@ -1185,6 +1230,26 @@ mod tests {
     fn sanitize_id_replaces_unsafe_chars() {
         assert_eq!(sanitize_id("dQw4w9WgXcQ"), "dQw4w9WgXcQ");
         assert_eq!(sanitize_id("a/b:c?d"), "a_b_c_d");
+    }
+
+    #[test]
+    fn corrupt_m3u8_saved_as_m4a_is_rejected() {
+        let dir = std::env::temp_dir().join(format!("ytm-dl-check-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let bad = dir.join("bad.m4a");
+        let mut m3u8 = b"#EXTM3U\n#EXT-X-VERSION:3\n".to_vec();
+        m3u8.resize(2048, b'a');
+        std::fs::write(&bad, &m3u8).unwrap();
+        assert!(!is_valid_downloaded_file(&bad));
+        assert!(!playback::is_valid_audio_bytes(&m3u8));
+
+        let good = dir.join("good.m4a");
+        let mut mp4 = vec![0u8; 2048];
+        mp4[4..8].copy_from_slice(b"ftyp");
+        std::fs::write(&good, &mp4).unwrap();
+        assert!(is_valid_downloaded_file(&good));
+        assert!(playback::is_valid_audio_bytes(&mp4));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

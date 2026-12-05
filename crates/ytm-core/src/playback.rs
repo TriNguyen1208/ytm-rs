@@ -11,11 +11,12 @@ use crate::ytmapi::Api;
 
 const FEED_STALL: Duration = Duration::from_secs(10);
 
-/// Resolved stream ready for a native player (Android ExoPlayer / iOS AVPlayer).
+/// Resolved stream ready for a native player (Android ExoPlayer / iOS AVPlayer) or download.
 #[derive(Clone, Debug)]
 pub struct ResolvedAudio {
     pub url: String,
     pub user_agent: String,
+    pub size: u64,
     pub duration_ms: u64,
     pub loudness_db: Option<f32>,
     pub is_opus: bool,
@@ -48,7 +49,7 @@ pub async fn probe_feed(http: &reqwest::Client, url: &str, ua: &str) -> anyhow::
     Ok((resp.url().to_string(), total))
 }
 
-/// Resolve the best playable audio URL for `video_id`.
+/// Resolve the best playable audio URL for streaming `video_id`.
 ///
 /// `prefer_opus` should be `true` on Android (ExoPlayer handles WebM/Opus 251) and
 /// `false` on iOS (`AVPlayer` plays HLS AAC and MP4/AAC natively, not WebM/Opus).
@@ -59,19 +60,41 @@ pub async fn resolve_audio_stream(
     video_id: &str,
     prefer_opus: bool,
 ) -> anyhow::Result<ResolvedAudio> {
+    resolve_audio_inner(api, http, jsc, video_id, prefer_opus, !prefer_opus).await
+}
+
+/// Resolve a direct binary audio file URL for offline download (never an `.m3u8` HLS playlist).
+pub async fn resolve_download_stream(
+    api: &Api,
+    http: &reqwest::Client,
+    jsc: &Arc<Solver>,
+    video_id: &str,
+    prefer_opus: bool,
+) -> anyhow::Result<ResolvedAudio> {
+    resolve_audio_inner(api, http, jsc, video_id, prefer_opus, false).await
+}
+
+async fn resolve_audio_inner(
+    api: &Api,
+    http: &reqwest::Client,
+    jsc: &Arc<Solver>,
+    video_id: &str,
+    prefer_opus: bool,
+    prefer_hls: bool,
+) -> anyhow::Result<ResolvedAudio> {
     let want = if prefer_opus { Want::Play } else { Want::Aac };
-    let prefer_hls = !prefer_opus;
     let session = api.account();
 
-    // 1. Primary path: visionOS (on iOS prefers audio-only HLS playlist for instant start
-    //    and immunity to 1 MiB progressive throttling; falls back to progressive AAC in the
-    //    same /player response without an extra network round-trip).
+    // 1. Primary path: visionOS (on iOS streaming prefers audio-only HLS playlist for instant
+    //    start and immunity to 1 MiB progressive throttling; for downloads or when HLS is
+    //    unavailable, uses progressive AAC/Opus from the same /player response).
     let vd = api.visitor_data(false).await?;
     let primary = innertube::visionos_hls_or_audio(http, video_id, &vd, prefer_hls, want).await;
     if let Ok((s, is_hls)) = primary {
         return Ok(ResolvedAudio {
             url: s.url,
             user_agent: innertube::UA.to_owned(),
+            size: s.size,
             duration_ms: s.duration_ms,
             loudness_db: s.loudness_db,
             is_opus: s.opus,
@@ -90,6 +113,7 @@ pub async fn resolve_audio_stream(
             return Ok(ResolvedAudio {
                 url: s.url,
                 user_agent: innertube::IOS_PRODUCER_UA.to_owned(),
+                size: s.size,
                 duration_ms: s.duration_ms,
                 loudness_db: s.loudness_db,
                 is_opus: s.opus,
@@ -102,6 +126,7 @@ pub async fn resolve_audio_stream(
             return Ok(ResolvedAudio {
                 url: s.url,
                 user_agent: innertube::UA.to_owned(),
+                size: s.size,
                 duration_ms: s.duration_ms,
                 loudness_db: s.loudness_db,
                 is_opus: s.opus,
@@ -119,16 +144,18 @@ pub async fn resolve_audio_stream(
                     webmusic::Audio::YouTube(s) => Ok(ResolvedAudio {
                         url: s.url,
                         user_agent: webmusic::UA.to_owned(),
+                        size: s.size,
                         duration_ms: s.duration_ms,
                         loudness_db: s.loudness_db,
                         is_opus: s.opus,
                         is_hls: false,
                     }),
                     webmusic::Audio::Feed(feed) => {
-                        let (url, _) = probe_feed(http, &feed.url, webmusic::UA).await?;
+                        let (url, size) = probe_feed(http, &feed.url, webmusic::UA).await?;
                         Ok(ResolvedAudio {
                             url,
                             user_agent: webmusic::UA.to_owned(),
+                            size,
                             duration_ms: feed.duration_ms,
                             loudness_db: None,
                             is_opus: false,
@@ -138,10 +165,11 @@ pub async fn resolve_audio_stream(
                 };
             }
         } else if let Ok(Some(feed)) = session.feed(http, jsc, video_id).await {
-            let (url, _) = probe_feed(http, &feed.url, webmusic::UA).await?;
+            let (url, size) = probe_feed(http, &feed.url, webmusic::UA).await?;
             return Ok(ResolvedAudio {
                 url,
                 user_agent: webmusic::UA.to_owned(),
+                size,
                 duration_ms: feed.duration_ms,
                 loudness_db: None,
                 is_opus: false,
@@ -151,6 +179,83 @@ pub async fn resolve_audio_stream(
     }
 
     Err(primary_err)
+}
+
+/// Download a resolved progressive audio stream in ranged chunks so googlevideo does not
+/// throttle single-connection downloads, and verify the resulting bytes are real binary
+/// audio rather than an `.m3u8` text manifest or HTML error page.
+pub async fn download_audio_bytes(http: &reqwest::Client, resolved: &ResolvedAudio) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(!resolved.is_hls, "cannot save an HLS playlist URL as a raw audio file");
+
+    let mut out = if resolved.size > 0 {
+        const CHUNK: u64 = 512 * 1024;
+        let total = resolved.size;
+        let is_googlevideo = resolved.url.contains("googlevideo.com");
+        let mut buf = Vec::with_capacity(total.min(64 * 1024 * 1024) as usize);
+        let mut start = 0u64;
+        while start < total {
+            let end = (start + CHUNK - 1).min(total - 1);
+            let mut last_err = None;
+            let mut chunk_bytes = None;
+            for attempt in 0..3 {
+                let req = if is_googlevideo {
+                    let sep = if resolved.url.contains('?') { '&' } else { '?' };
+                    http.get(format!("{}{sep}range={start}-{end}", resolved.url))
+                        .header("User-Agent", &resolved.user_agent)
+                } else {
+                    http.get(&resolved.url)
+                        .header("User-Agent", &resolved.user_agent)
+                        .header("Range", format!("bytes={start}-{end}"))
+                };
+                match req.timeout(Duration::from_secs(20)).send().await.and_then(reqwest::Response::error_for_status) {
+                    Ok(resp) => match resp.bytes().await {
+                        Ok(b) if !b.is_empty() => {
+                            chunk_bytes = Some(b);
+                            break;
+                        }
+                        Ok(_) => last_err = Some(anyhow::anyhow!("empty chunk for bytes {start}-{end}")),
+                        Err(e) => last_err = Some(e.into()),
+                    },
+                    Err(e) => last_err = Some(e.into()),
+                }
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(300 * (attempt + 1))).await;
+                }
+            }
+            let b = chunk_bytes.ok_or_else(|| last_err.unwrap_or_else(|| anyhow::anyhow!("download failed at byte {start}")))?;
+            buf.extend_from_slice(&b);
+            start += b.len() as u64;
+        }
+        buf
+    } else {
+        http.get(&resolved.url)
+            .header("User-Agent", &resolved.user_agent)
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?
+            .to_vec()
+    };
+
+    anyhow::ensure!(is_valid_audio_bytes(&out), "downloaded data is not a valid audio file");
+    if resolved.size > 0 && (out.len() as u64) > resolved.size {
+        out.truncate(resolved.size as usize);
+    }
+    Ok(out)
+}
+
+/// Quick magic-byte check to reject `.m3u8` playlists or HTML error pages masquerading as audio.
+pub fn is_valid_audio_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 128 {
+        return false;
+    }
+    let head = bytes.get(..16).unwrap_or(bytes);
+    !(head.starts_with(b"#EXTM3U")
+        || head.starts_with(b"<!DOCTYPE")
+        || head.starts_with(b"<html")
+        || head.starts_with(b"<HTML"))
 }
 
 fn is_account_error(e: &anyhow::Error) -> bool {

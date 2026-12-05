@@ -186,9 +186,9 @@ class _SearchScreenState extends State<SearchScreen> {
                 : null,
           ),
           onChanged: (v) {
-            if (_results != null) {
-              setState(() => _results = null);
-            }
+            setState(() {
+              if (_results != null) _results = null;
+            });
             _onQueryChanged(v);
           },
           onSubmitted: _submitSearch,
@@ -259,9 +259,13 @@ class _SearchScreenState extends State<SearchScreen> {
       }
       if (results.cards.isNotEmpty) {
         return ListView.builder(
+          controller: _scroll,
           padding: const EdgeInsets.only(bottom: 110),
-          itemCount: results.cards.length,
+          itemCount: results.cards.length + (_loadingMore ? 1 : 0),
           itemBuilder: (_, i) {
+            if (i >= results.cards.length) {
+              return const Padding(padding: EdgeInsets.all(20), child: Center(child: CircularProgressIndicator()));
+            }
             final card = results.cards[i];
             return ListTile(
               leading: ArtworkImage(thumbs: card.thumbs, size: 52, radius: 8, round: card.round),

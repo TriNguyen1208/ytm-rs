@@ -46,12 +46,33 @@ class _ArtistScreenState extends State<ArtistScreen> {
     }
   }
 
+  bool _subscribing = false;
+
+  String? _resolveChannelId(ArtistPageDto a) {
+    if (a.channelId != null && a.channelId!.isNotEmpty) return a.channelId!;
+    if (a.id.startsWith('UC')) return a.id;
+    return null;
+  }
+
   Future<void> _toggleSubscribe(ArtistPageDto a) async {
-    final chId = a.channelId;
+    if (_subscribing) return;
+    final services = AppServices.of(context);
+    final messenger = ScaffoldMessenger.of(context);
+    if (services.auth.account.value == null) {
+      messenger.showSnackBar(
+        const SnackBar(
+          content: Text('Please sign in with Google to save artists to your library.'),
+        ),
+      );
+      return;
+    }
+    final chId = _resolveChannelId(a);
     if (chId == null || chId.isEmpty) return;
     final next = !a.subscribed;
+    setState(() => _subscribing = true);
     try {
       await setArtistSubscribed(channelId: chId, subscribed: next);
+      services.notifyLibraryChanged();
       if (mounted) {
         setState(() {
           _artist = ArtistPageDto(
@@ -60,7 +81,7 @@ class _ArtistScreenState extends State<ArtistScreen> {
             banner: a.banner,
             subscribers: a.subscribers,
             subscribed: next,
-            channelId: a.channelId,
+            channelId: chId,
             description: a.description,
             topSongs: a.topSongs,
             topPlaylist: a.topPlaylist,
@@ -71,11 +92,20 @@ class _ArtistScreenState extends State<ArtistScreen> {
             similar: a.similar,
           );
         });
+        messenger.showSnackBar(
+          SnackBar(
+            content: Text(
+              next ? 'Saved ${a.name} to library' : 'Removed ${a.name} from library',
+            ),
+          ),
+        );
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Failed: $e')));
+        messenger.showSnackBar(SnackBar(content: Text('Failed: $e')));
       }
+    } finally {
+      if (mounted) setState(() => _subscribing = false);
     }
   }
 
@@ -99,7 +129,11 @@ class _ArtistScreenState extends State<ArtistScreen> {
                         children: [
                           ArtworkImage(thumbs: artist.banner, size: 140, round: true, minPx: 544),
                           const SizedBox(height: 14),
-                          Text(artist.name, style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w700)),
+                          Text(
+                            artist.name,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w700),
+                          ),
                           if (artist.subscribers != null) ...[
                             const SizedBox(height: 4),
                             Text(
@@ -108,22 +142,40 @@ class _ArtistScreenState extends State<ArtistScreen> {
                             ),
                           ],
                           const SizedBox(height: 12),
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.center,
+                          Wrap(
+                            alignment: WrapAlignment.center,
+                            spacing: 10,
+                            runSpacing: 10,
                             children: [
                               if (artist.topSongs.isNotEmpty)
                                 FilledButton.icon(
                                   icon: const Icon(Icons.play_arrow_rounded),
-                                  label: const Text('Play Top Songs'),
+                                  label: const Text('Play'),
                                   onPressed: () => audio.playTracks(artist.topSongs),
                                 ),
-                              if (artist.channelId != null) ...[
-                                const SizedBox(width: 10),
-                                OutlinedButton(
-                                  onPressed: () => _toggleSubscribe(artist),
-                                  child: Text(artist.subscribed ? 'Subscribed' : 'Subscribe'),
+                              if (artist.topSongs.length > 1)
+                                OutlinedButton.icon(
+                                  icon: const Icon(Icons.shuffle_rounded),
+                                  label: const Text('Shuffle'),
+                                  onPressed: () => audio.playTracks(artist.topSongs, shuffle: true),
                                 ),
-                              ],
+                              if (_resolveChannelId(artist) != null)
+                                OutlinedButton.icon(
+                                  icon: _subscribing
+                                      ? const SizedBox(
+                                          width: 16,
+                                          height: 16,
+                                          child: CircularProgressIndicator(strokeWidth: 2),
+                                        )
+                                      : Icon(
+                                          artist.subscribed
+                                              ? Icons.check_rounded
+                                              : Icons.person_add_alt_1_rounded,
+                                          color: artist.subscribed ? YtmTheme.accent : null,
+                                        ),
+                                  onPressed: _subscribing ? null : () => _toggleSubscribe(artist),
+                                  label: Text(artist.subscribed ? 'Subscribed' : 'Subscribe'),
+                                ),
                             ],
                           ),
                         ],

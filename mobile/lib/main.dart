@@ -51,19 +51,35 @@ Future<void> main() async {
     }
 
     final downloadedIds = ValueNotifier<Set<String>>({});
+    final libraryVersion = ValueNotifier<int>(0);
+    final savedCollectionIds = ValueNotifier<Set<String>>({});
+    final restrictedMode = ValueNotifier<bool>(false);
+    final shellKey = GlobalKey<MobileShellState>();
 
-    runApp(
-      AppServices(
-        auth: auth,
-        audio: audioHandler,
-        downloadedIds: downloadedIds,
-        child: const YtmMobileApp(),
-      ),
+    final services = AppServices(
+      auth: auth,
+      audio: audioHandler,
+      downloadedIds: downloadedIds,
+      libraryVersion: libraryVersion,
+      savedCollectionIds: savedCollectionIds,
+      restrictedMode: restrictedMode,
+      activeTabNavigator: () => shellKey.currentState?.currentNavigatorKey,
+      child: YtmMobileApp(shellKey: shellKey),
     );
 
-    // Hydrate account metadata and local downloads after the first frame so
-    // cold launch on iOS renders immediately without waiting on network I/O.
-    unawaited(auth.restoreSession());
+    // Keep saved collection IDs and Library tab in sync whenever sign-in state changes.
+    auth.account.addListener(() {
+      libraryVersion.value = libraryVersion.value + 1;
+      unawaited(services.refreshSavedCollections());
+    });
+
+    runApp(services);
+
+    // Hydrate account metadata, saved library IDs, and local downloads after the
+    // first frame so cold launch on iOS renders immediately without blocking.
+    unawaited(
+      auth.restoreSession().then((_) => services.refreshSavedCollections()),
+    );
     unawaited(
       getDownloadedTracks().then((downloaded) {
         downloadedIds.value = downloaded.map((d) => d.track.id).toSet();
@@ -123,7 +139,9 @@ class _StartupErrorApp extends StatelessWidget {
 }
 
 class YtmMobileApp extends StatelessWidget {
-  const YtmMobileApp({super.key});
+  final GlobalKey<MobileShellState>? shellKey;
+
+  const YtmMobileApp({super.key, this.shellKey});
 
   @override
   Widget build(BuildContext context) {
@@ -131,7 +149,7 @@ class YtmMobileApp extends StatelessWidget {
       title: 'YT Music',
       debugShowCheckedModeBanner: false,
       theme: YtmTheme.dark(),
-      home: const MobileShell(),
+      home: MobileShell(key: shellKey),
     );
   }
 }
@@ -140,48 +158,86 @@ class MobileShell extends StatefulWidget {
   const MobileShell({super.key});
 
   @override
-  State<MobileShell> createState() => _MobileShellState();
+  State<MobileShell> createState() => MobileShellState();
 }
 
-class _MobileShellState extends State<MobileShell> {
+class MobileShellState extends State<MobileShell> {
   int _tab = 0;
 
-  static const _pages = [
+  final List<GlobalKey<NavigatorState>> _navKeys = [
+    GlobalKey<NavigatorState>(),
+    GlobalKey<NavigatorState>(),
+    GlobalKey<NavigatorState>(),
+  ];
+
+  GlobalKey<NavigatorState> get currentNavigatorKey => _navKeys[_tab];
+
+  static const _roots = [
     HomeScreen(),
     SearchScreen(),
     LibraryScreen(),
   ];
 
+  Widget _buildTabNavigator(int index) {
+    return Navigator(
+      key: _navKeys[index],
+      onGenerateRoute: (_) => MaterialPageRoute<void>(
+        builder: (_) => _roots[index],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      body: IndexedStack(index: _tab, children: _pages),
-      bottomNavigationBar: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          const MiniPlayer(),
-          NavigationBar(
-            selectedIndex: _tab,
-            onDestinationSelected: (i) => setState(() => _tab = i),
-            destinations: const [
-              NavigationDestination(
-                icon: Icon(Icons.home_outlined),
-                selectedIcon: Icon(Icons.home_rounded),
-                label: 'Home',
-              ),
-              NavigationDestination(
-                icon: Icon(Icons.search_rounded),
-                selectedIcon: Icon(Icons.search_rounded),
-                label: 'Search',
-              ),
-              NavigationDestination(
-                icon: Icon(Icons.library_music_outlined),
-                selectedIcon: Icon(Icons.library_music_rounded),
-                label: 'Library',
-              ),
-            ],
-          ),
-        ],
+    return PopScope(
+      canPop: false,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        final nav = _navKeys[_tab].currentState;
+        if (nav != null && nav.canPop()) {
+          nav.pop();
+        } else if (_tab != 0) {
+          setState(() => _tab = 0);
+        }
+      },
+      child: Scaffold(
+        body: IndexedStack(
+          index: _tab,
+          children: List.generate(_roots.length, _buildTabNavigator),
+        ),
+        bottomNavigationBar: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const MiniPlayer(),
+            NavigationBar(
+              selectedIndex: _tab,
+              onDestinationSelected: (i) {
+                if (i == _tab) {
+                  _navKeys[i].currentState?.popUntil((r) => r.isFirst);
+                } else {
+                  setState(() => _tab = i);
+                }
+              },
+              destinations: const [
+                NavigationDestination(
+                  icon: Icon(Icons.home_outlined),
+                  selectedIcon: Icon(Icons.home_rounded),
+                  label: 'Home',
+                ),
+                NavigationDestination(
+                  icon: Icon(Icons.search_rounded),
+                  selectedIcon: Icon(Icons.search_rounded),
+                  label: 'Search',
+                ),
+                NavigationDestination(
+                  icon: Icon(Icons.library_music_outlined),
+                  selectedIcon: Icon(Icons.library_music_rounded),
+                  label: 'Library',
+                ),
+              ],
+            ),
+          ],
+        ),
       ),
     );
   }

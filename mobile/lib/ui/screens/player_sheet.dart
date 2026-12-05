@@ -12,6 +12,7 @@ import 'package:ytm_mobile/ui/widgets/media_widgets.dart';
 void showPlayerSheet(BuildContext context) {
   showModalBottomSheet(
     context: context,
+    useRootNavigator: true,
     isScrollControlled: true,
     useSafeArea: true,
     backgroundColor: YtmTheme.background,
@@ -39,6 +40,11 @@ class _PlayerSheetState extends State<PlayerSheet> with SingleTickerProviderStat
   LyricsTranslationDto? _translation;
   bool _showTranslation = false;
 
+  double? _draggingMs;
+  final ScrollController _lyricsScroll = ScrollController();
+  int _lastScrolledLyricIdx = -1;
+  List<GlobalKey> _lyricKeys = [];
+
   @override
   void initState() {
     super.initState();
@@ -47,6 +53,7 @@ class _PlayerSheetState extends State<PlayerSheet> with SingleTickerProviderStat
 
   @override
   void dispose() {
+    _lyricsScroll.dispose();
     _tabs.dispose();
     super.dispose();
   }
@@ -193,7 +200,7 @@ class _PlayerSheetState extends State<PlayerSheet> with SingleTickerProviderStat
                   ),
                   IconButton(
                     icon: const Icon(Icons.more_vert_rounded),
-                    onPressed: () => showTrackMenu(context, track),
+                    onPressed: () => showTrackMenu(context, track, closeParentModal: true),
                   ),
                 ],
               ),
@@ -251,11 +258,26 @@ class _PlayerSheetState extends State<PlayerSheet> with SingleTickerProviderStat
                           ),
                         ),
                         const SizedBox(height: 4),
-                        Text(
-                          track.artists.map((a) => a.name).join(', '),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontSize: 15, color: YtmTheme.textSecondary),
+                        GestureDetector(
+                          onTap: () {
+                            final artistId = track.artists
+                                .where((a) => a.id != null)
+                                .map((a) => a.id!)
+                                .firstOrNull;
+                            if (artistId == null) return;
+                            Navigator.of(context, rootNavigator: true).pop();
+                            navigateToTarget(
+                              context,
+                              TargetDto.artist(id: artistId),
+                              useActiveTabNavigator: true,
+                            );
+                          },
+                          child: Text(
+                            track.artists.map((a) => a.name).join(', '),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 15, color: YtmTheme.textSecondary),
+                          ),
                         ),
                       ],
                     ),
@@ -307,17 +329,30 @@ class _PlayerSheetState extends State<PlayerSheet> with SingleTickerProviderStat
                     ),
                     onPressed: () => _toggleDislike(track),
                   ),
+                  IconButton(
+                    tooltip: 'Save to playlist',
+                    icon: const Icon(Icons.playlist_add_rounded, color: YtmTheme.textSecondary),
+                    onPressed: () => showAddToPlaylistSheet(context, track),
+                  ),
                   const Spacer(),
                   ValueListenableBuilder<String?>(
                     valueListenable: audio.playbackError,
                     builder: (_, err, __) {
                       if (err == null) return const SizedBox.shrink();
                       return Flexible(
-                        child: Text(
-                          err,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(color: YtmTheme.accent, fontSize: 12),
+                        child: TextButton.icon(
+                          style: TextButton.styleFrom(
+                            foregroundColor: YtmTheme.accent,
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                          ),
+                          icon: const Icon(Icons.refresh_rounded, size: 16),
+                          label: Text(
+                            err,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                          onPressed: audio.retryCurrentTrack,
                         ),
                       );
                     },
@@ -329,11 +364,13 @@ class _PlayerSheetState extends State<PlayerSheet> with SingleTickerProviderStat
           StreamBuilder<Duration>(
             stream: audio.positionStream,
             builder: (_, posSnap) {
-              final pos = posSnap.data ?? audio.position;
+              final pos = _draggingMs != null
+                  ? Duration(milliseconds: _draggingMs!.round())
+                  : (posSnap.data ?? audio.position);
               final total = audio.duration ??
                   (track.durationSecs != null ? Duration(seconds: track.durationSecs!) : Duration.zero);
               final maxMs = total.inMilliseconds.toDouble().clamp(1.0, double.infinity);
-              final valMs = pos.inMilliseconds.toDouble().clamp(0.0, maxMs);
+              final valMs = (_draggingMs ?? pos.inMilliseconds.toDouble()).clamp(0.0, maxMs);
               return Column(
                 children: [
                   SliderTheme(
@@ -347,7 +384,11 @@ class _PlayerSheetState extends State<PlayerSheet> with SingleTickerProviderStat
                     child: Slider(
                       value: valMs,
                       max: maxMs,
-                      onChanged: (v) => audio.seek(Duration(milliseconds: v.round())),
+                      onChanged: (v) => setState(() => _draggingMs = v),
+                      onChangeEnd: (v) {
+                        setState(() => _draggingMs = null);
+                        audio.seek(Duration(milliseconds: v.round()));
+                      },
                     ),
                   ),
                   Padding(
@@ -439,6 +480,10 @@ class _PlayerSheetState extends State<PlayerSheet> with SingleTickerProviderStat
     }
     final src = _lyricsSources[_selectedSourceIdx.clamp(0, _lyricsSources.length - 1)];
     final isSynced = src.syncKind != 'none';
+    if (_lyricKeys.length != src.lines.length) {
+      _lyricKeys = List.generate(src.lines.length, (_) => GlobalKey());
+      _lastScrolledLyricIdx = -1;
+    }
 
     return Column(
       children: [
@@ -495,74 +540,97 @@ class _PlayerSheetState extends State<PlayerSheet> with SingleTickerProviderStat
                   }
                 }
               }
-              return ListView.builder(
-                padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 16),
-                itemCount: src.lines.length + 1,
-                itemBuilder: (_, i) {
-                  if (i == src.lines.length) {
-                    final credits = <String>[
-                      if (src.songwriters.isNotEmpty) 'Written by: ${src.songwriters.join(', ')}',
-                      if (src.unisonSubmitter != null) 'Lyrics via Unison (${src.unisonSubmitter})',
-                    ];
-                    if (credits.isEmpty) return const SizedBox(height: 32);
-                    return Padding(
-                      padding: const EdgeInsets.only(top: 24, bottom: 32),
-                      child: Text(
-                        credits.join('\n'),
-                        style: const TextStyle(color: YtmTheme.textSecondary, fontSize: 12),
-                      ),
+              if (isSynced && activeIdx >= 0 && activeIdx != _lastScrolledLyricIdx) {
+                _lastScrolledLyricIdx = activeIdx;
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (!mounted || activeIdx >= _lyricKeys.length) return;
+                  final ctx = _lyricKeys[activeIdx].currentContext;
+                  if (ctx != null) {
+                    Scrollable.ensureVisible(
+                      ctx,
+                      alignment: 0.35,
+                      duration: const Duration(milliseconds: 350),
+                      curve: Curves.easeOutCubic,
                     );
                   }
-                  final line = src.lines[i];
-                  final active = i == activeIdx;
-                  final trans = _showTranslation && _translation != null && i < _translation!.translated.length
-                      ? _translation!.translated[i]
-                      : null;
-                  final roman = line.romanization ??
-                      (_showTranslation && _translation != null && i < _translation!.romanized.length
-                          ? _translation!.romanized[i]
-                          : null);
+                });
+              }
+              return SingleChildScrollView(
+                controller: _lyricsScroll,
+                padding: const EdgeInsets.symmetric(horizontal: 22, vertical: 16),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    for (int i = 0; i < src.lines.length; i++)
+                      Builder(
+                        key: _lyricKeys[i],
+                        builder: (_) {
+                          final line = src.lines[i];
+                          final active = i == activeIdx;
+                          final trans = _showTranslation && _translation != null && i < _translation!.translated.length
+                              ? _translation!.translated[i]
+                              : null;
+                          final roman = line.romanization ??
+                              (_showTranslation && _translation != null && i < _translation!.romanized.length
+                                  ? _translation!.romanized[i]
+                                  : null);
 
-                  return InkWell(
-                    onTap: isSynced ? () => audio.seek(Duration(milliseconds: line.startMs)) : null,
-                    borderRadius: BorderRadius.circular(8),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 8),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            line.instrumental ? '• • •' : line.text,
-                            style: TextStyle(
-                              fontSize: active ? 21 : 17,
-                              fontWeight: active ? FontWeight.w700 : FontWeight.w500,
-                              color: active
-                                  ? YtmTheme.textPrimary
-                                  : YtmTheme.textSecondary.withValues(alpha: isSynced ? 0.65 : 0.9),
-                              height: 1.35,
-                            ),
-                          ),
-                          if (roman != null && roman.isNotEmpty)
-                            Padding(
-                              padding: const EdgeInsets.only(top: 3),
-                              child: Text(
-                                roman,
-                                style: const TextStyle(color: YtmTheme.textSecondary, fontSize: 13),
+                          return InkWell(
+                            onTap: isSynced ? () => audio.seek(Duration(milliseconds: line.startMs)) : null,
+                            borderRadius: BorderRadius.circular(8),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 8),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    line.instrumental ? '• • •' : line.text,
+                                    style: TextStyle(
+                                      fontSize: active ? 21 : 17,
+                                      fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                                      color: active
+                                          ? YtmTheme.textPrimary
+                                          : YtmTheme.textSecondary.withValues(alpha: isSynced ? 0.65 : 0.9),
+                                      height: 1.35,
+                                    ),
+                                  ),
+                                  if (roman != null && roman.isNotEmpty)
+                                    Padding(
+                                      padding: const EdgeInsets.only(top: 3),
+                                      child: Text(
+                                        roman,
+                                        style: const TextStyle(color: YtmTheme.textSecondary, fontSize: 13),
+                                      ),
+                                    ),
+                                  if (trans != null && trans.isNotEmpty)
+                                    Padding(
+                                      padding: const EdgeInsets.only(top: 3),
+                                      child: Text(
+                                        trans,
+                                        style: TextStyle(color: YtmTheme.accent.withValues(alpha: 0.9), fontSize: 13.5),
+                                      ),
+                                    ),
+                                ],
                               ),
                             ),
-                          if (trans != null && trans.isNotEmpty)
-                            Padding(
-                              padding: const EdgeInsets.only(top: 3),
-                              child: Text(
-                                trans,
-                                style: TextStyle(color: YtmTheme.accent.withValues(alpha: 0.9), fontSize: 13.5),
-                              ),
-                            ),
-                        ],
+                          );
+                        },
                       ),
-                    ),
-                  );
-                },
+                    if (src.songwriters.isNotEmpty || src.unisonSubmitter != null)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 24, bottom: 32),
+                        child: Text(
+                          [
+                            if (src.songwriters.isNotEmpty) 'Written by: ${src.songwriters.join(', ')}',
+                            if (src.unisonSubmitter != null) 'Lyrics via Unison (${src.unisonSubmitter})',
+                          ].join('\n'),
+                          style: const TextStyle(color: YtmTheme.textSecondary, fontSize: 12),
+                        ),
+                      )
+                    else
+                      const SizedBox(height: 32),
+                  ],
+                ),
               );
             },
           ),

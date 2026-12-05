@@ -14,6 +14,7 @@ class LibraryScreen extends StatefulWidget {
 
 class _LibraryScreenState extends State<LibraryScreen> with SingleTickerProviderStateMixin {
   late final TabController _tabs;
+  AppServices? _services;
   LibraryDto? _lib;
   List<TrackDto> _history = [];
   List<DownloadedTrackDto> _downloads = [];
@@ -27,12 +28,40 @@ class _LibraryScreenState extends State<LibraryScreen> with SingleTickerProvider
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final services = AppServices.of(context);
+    if (_services != services) {
+      _detachListeners();
+      _services = services;
+      services.libraryVersion.addListener(_load);
+      services.downloadedIds.addListener(_reloadDownloadsOnly);
+    }
+  }
+
+  void _detachListeners() {
+    _services?.libraryVersion.removeListener(_load);
+    _services?.downloadedIds.removeListener(_reloadDownloadsOnly);
+  }
+
+  @override
   void dispose() {
+    _detachListeners();
     _tabs.dispose();
     super.dispose();
   }
 
+  Future<void> _reloadDownloadsOnly() async {
+    try {
+      final downloads = await getDownloadedTracks();
+      if (mounted) {
+        setState(() => _downloads = downloads);
+      }
+    } catch (_) {}
+  }
+
   Future<void> _load() async {
+    if (!mounted) return;
     setState(() => _loading = true);
     try {
       final downloads = await getDownloadedTracks();
@@ -85,9 +114,7 @@ class _LibraryScreenState extends State<LibraryScreen> with SingleTickerProvider
             children: [
               _buildDownloads(),
               account == null ? _signInPrompt(context) : _buildCards(_lib?.playlists ?? []),
-              account == null
-                  ? _signInPrompt(context)
-                  : _buildCards([...(_lib?.albums ?? []), ...(_lib?.artists ?? []), ...(_lib?.podcasts ?? [])]),
+              account == null ? _signInPrompt(context) : _buildAlbumsAndArtists(),
               account == null ? _signInPrompt(context) : _buildTracks(_history),
             ],
           );
@@ -115,7 +142,7 @@ class _LibraryScreenState extends State<LibraryScreen> with SingleTickerProvider
               icon: const Icon(Icons.login_rounded),
               label: const Text('Sign in with Google'),
               onPressed: () async {
-                final ok = await Navigator.of(context).push<bool>(
+                final ok = await Navigator.of(context, rootNavigator: true).push<bool>(
                   MaterialPageRoute(builder: (_) => const LoginWebViewScreen()),
                 );
                 if (ok == true) _load();
@@ -144,16 +171,38 @@ class _LibraryScreenState extends State<LibraryScreen> with SingleTickerProvider
       );
     }
     final tracks = _downloads.map((d) => d.track).toList();
+    final audio = AppServices.of(context).audio;
     return RefreshIndicator(
       onRefresh: _load,
       child: ListView.builder(
         padding: const EdgeInsets.only(bottom: 110),
-        itemCount: _downloads.length,
+        itemCount: _downloads.length + 1,
         itemBuilder: (_, i) {
-          final item = _downloads[i];
+          if (i == 0) {
+            return Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+              child: Row(
+                children: [
+                  FilledButton.icon(
+                    icon: const Icon(Icons.play_arrow_rounded),
+                    label: const Text('Play all'),
+                    onPressed: () => audio.playTracks(tracks),
+                  ),
+                  const SizedBox(width: 10),
+                  OutlinedButton.icon(
+                    icon: const Icon(Icons.shuffle_rounded),
+                    label: const Text('Shuffle'),
+                    onPressed: () => audio.playTracks(tracks, shuffle: true),
+                  ),
+                ],
+              ),
+            );
+          }
+          final idx = i - 1;
+          final item = _downloads[idx];
           return TrackTile(
             track: item.track,
-            onTap: () => AppServices.of(context).audio.playTracks(tracks, startIndex: i),
+            onTap: () => audio.playTracks(tracks, startIndex: idx),
             trailing: IconButton(
               icon: const Icon(Icons.delete_outline_rounded, color: YtmTheme.textSecondary),
               onPressed: () async {
@@ -165,6 +214,61 @@ class _LibraryScreenState extends State<LibraryScreen> with SingleTickerProvider
             ),
           );
         },
+      ),
+    );
+  }
+
+  Widget _buildAlbumsAndArtists() {
+    final albums = _lib?.albums ?? [];
+    final artists = _lib?.artists ?? [];
+    final podcasts = _lib?.podcasts ?? [];
+    if (_loading && albums.isEmpty && artists.isEmpty && podcasts.isEmpty) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    if (albums.isEmpty && artists.isEmpty && podcasts.isEmpty) {
+      return const Center(
+        child: Text('Nothing here yet', style: TextStyle(color: YtmTheme.textSecondary)),
+      );
+    }
+    Widget sectionHeader(String title) => Padding(
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 6),
+          child: Text(
+            title,
+            style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+          ),
+        );
+    Widget cardRow(CardDto card) => ListTile(
+          leading: ArtworkImage(thumbs: card.thumbs, size: 52, radius: 8, round: card.round),
+          title: Text(card.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+          subtitle: card.subtitle.isNotEmpty
+              ? Text(
+                  card.subtitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: YtmTheme.textSecondary),
+                )
+              : null,
+          onTap: () => navigateToTarget(context, card.target),
+        );
+
+    return RefreshIndicator(
+      onRefresh: _load,
+      child: ListView(
+        padding: const EdgeInsets.only(bottom: 110),
+        children: [
+          if (albums.isNotEmpty) ...[
+            sectionHeader('Albums'),
+            ...albums.map(cardRow),
+          ],
+          if (artists.isNotEmpty) ...[
+            sectionHeader('Artists'),
+            ...artists.map(cardRow),
+          ],
+          if (podcasts.isNotEmpty) ...[
+            sectionHeader('Podcasts'),
+            ...podcasts.map(cardRow),
+          ],
+        ],
       ),
     );
   }

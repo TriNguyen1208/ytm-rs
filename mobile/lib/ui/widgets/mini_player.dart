@@ -69,30 +69,46 @@ class MiniPlayer extends StatelessWidget {
                           ],
                         ),
                       ),
-                      ValueListenableBuilder<bool>(
-                        valueListenable: audio.loadingTrack,
-                        builder: (_, loading, __) {
-                          if (loading) {
-                            return const Padding(
-                              padding: EdgeInsets.all(10),
-                              child: SizedBox(
-                                width: 22,
-                                height: 22,
-                                child: CircularProgressIndicator(strokeWidth: 2.2),
+                      ValueListenableBuilder<String?>(
+                        valueListenable: audio.playbackError,
+                        builder: (_, err, __) {
+                          if (err != null) {
+                            return IconButton(
+                              tooltip: 'Retry playback',
+                              icon: const Icon(
+                                Icons.refresh_rounded,
+                                size: 26,
+                                color: YtmTheme.accent,
                               ),
+                              onPressed: audio.retryCurrentTrack,
                             );
                           }
-                          return StreamBuilder<PlayerState>(
-                            stream: audio.playerStateStream,
-                            builder: (_, snap) {
-                              final isPlaying = snap.data?.playing ?? audio.playing;
-                              return IconButton(
-                                icon: Icon(
-                                  isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                                  size: 28,
-                                  color: YtmTheme.textPrimary,
-                                ),
-                                onPressed: () => isPlaying ? audio.pause() : audio.play(),
+                          return ValueListenableBuilder<bool>(
+                            valueListenable: audio.loadingTrack,
+                            builder: (_, loading, __) {
+                              if (loading) {
+                                return const Padding(
+                                  padding: EdgeInsets.all(10),
+                                  child: SizedBox(
+                                    width: 22,
+                                    height: 22,
+                                    child: CircularProgressIndicator(strokeWidth: 2.2),
+                                  ),
+                                );
+                              }
+                              return StreamBuilder<PlayerState>(
+                                stream: audio.playerStateStream,
+                                builder: (_, snap) {
+                                  final isPlaying = snap.data?.playing ?? audio.playing;
+                                  return IconButton(
+                                    icon: Icon(
+                                      isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                                      size: 28,
+                                      color: YtmTheme.textPrimary,
+                                    ),
+                                    onPressed: () => isPlaying ? audio.pause() : audio.play(),
+                                  );
+                                },
                               );
                             },
                           );

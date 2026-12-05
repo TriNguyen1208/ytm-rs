@@ -59,20 +59,32 @@ class ArtworkImage extends StatelessWidget {
   }
 }
 
-void navigateToTarget(BuildContext context, TargetDto target, {List<TrackDto>? queue}) {
+void navigateToTarget(
+  BuildContext context,
+  TargetDto target, {
+  List<TrackDto>? queue,
+  bool useActiveTabNavigator = false,
+}) {
+  final services = AppServices.of(context);
+  NavigatorState? targetNav;
+  if (useActiveTabNavigator) {
+    targetNav = services.activeTabNavigator?.call()?.currentState;
+  }
+  targetNav ??= Navigator.of(context);
+
   switch (target) {
     case TargetDto_Song(:final track):
-      AppServices.of(context).audio.playTrack(track, contextQueue: queue);
+      services.audio.playTrack(track, contextQueue: queue);
     case TargetDto_Album(:final id):
-      Navigator.of(context).push(
+      targetNav.push(
         MaterialPageRoute(builder: (_) => CollectionScreen(id: id, isAlbum: true)),
       );
     case TargetDto_Playlist(:final id):
-      Navigator.of(context).push(
+      targetNav.push(
         MaterialPageRoute(builder: (_) => CollectionScreen(id: id, isAlbum: false)),
       );
     case TargetDto_Artist(:final id):
-      Navigator.of(context).push(
+      targetNav.push(
         MaterialPageRoute(builder: (_) => ArtistScreen(artistId: id)),
       );
   }
@@ -237,14 +249,20 @@ class TrackTile extends StatelessWidget {
   }
 }
 
-void showTrackMenu(BuildContext context, TrackDto track) {
+void showTrackMenu(
+  BuildContext context,
+  TrackDto track, {
+  bool closeParentModal = false,
+}) {
   final services = AppServices.of(context);
   final messenger = ScaffoldMessenger.of(context);
+  final rootNav = Navigator.of(context, rootNavigator: true);
   final firstArtistId = track.artists.where((a) => a.id != null).map((a) => a.id!).firstOrNull;
   final albumId = track.album?.id;
 
   showModalBottomSheet(
     context: context,
+    useRootNavigator: true,
     backgroundColor: YtmTheme.surface,
     shape: const RoundedRectangleBorder(
       borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
@@ -288,6 +306,14 @@ void showTrackMenu(BuildContext context, TrackDto track) {
                   },
                 ),
                 ListTile(
+                  leading: const Icon(Icons.playlist_add_rounded),
+                  title: const Text('Save to playlist'),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    showAddToPlaylistSheet(context, track);
+                  },
+                ),
+                ListTile(
                   leading: Icon(isDownloaded ? Icons.delete_outline_rounded : Icons.download_rounded),
                   title: Text(isDownloaded ? 'Remove offline download' : 'Download offline'),
                   onTap: () async {
@@ -314,8 +340,13 @@ void showTrackMenu(BuildContext context, TrackDto track) {
                     title: const Text('Go to artist'),
                     onTap: () {
                       Navigator.pop(ctx);
-                      Navigator.of(context).push(
-                        MaterialPageRoute(builder: (_) => ArtistScreen(artistId: firstArtistId)),
+                      if (closeParentModal && rootNav.canPop()) {
+                        rootNav.pop();
+                      }
+                      navigateToTarget(
+                        context,
+                        TargetDto.artist(id: firstArtistId),
+                        useActiveTabNavigator: closeParentModal,
                       );
                     },
                   ),
@@ -325,8 +356,13 @@ void showTrackMenu(BuildContext context, TrackDto track) {
                     title: const Text('Go to album'),
                     onTap: () {
                       Navigator.pop(ctx);
-                      Navigator.of(context).push(
-                        MaterialPageRoute(builder: (_) => CollectionScreen(id: albumId, isAlbum: true)),
+                      if (closeParentModal && rootNav.canPop()) {
+                        rootNav.pop();
+                      }
+                      navigateToTarget(
+                        context,
+                        TargetDto.album(id: albumId),
+                        useActiveTabNavigator: closeParentModal,
                       );
                     },
                   ),
@@ -337,4 +373,208 @@ void showTrackMenu(BuildContext context, TrackDto track) {
       );
     },
   );
+}
+
+Future<void> showAddToPlaylistSheet(BuildContext context, TrackDto track) async {
+  final services = AppServices.of(context);
+  final messenger = ScaffoldMessenger.of(context);
+  if (services.auth.account.value == null) {
+    messenger.showSnackBar(
+      const SnackBar(content: Text('Please sign in with Google to save to a playlist.')),
+    );
+    return;
+  }
+
+  await showModalBottomSheet<void>(
+    context: context,
+    useRootNavigator: true,
+    isScrollControlled: true,
+    backgroundColor: YtmTheme.surface,
+    shape: const RoundedRectangleBorder(
+      borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+    ),
+    builder: (ctx) => _AddToPlaylistSheet(track: track, messenger: messenger),
+  );
+}
+
+class _AddToPlaylistSheet extends StatefulWidget {
+  final TrackDto track;
+  final ScaffoldMessengerState messenger;
+
+  const _AddToPlaylistSheet({required this.track, required this.messenger});
+
+  @override
+  State<_AddToPlaylistSheet> createState() => _AddToPlaylistSheetState();
+}
+
+class _AddToPlaylistSheetState extends State<_AddToPlaylistSheet> {
+  List<CardDto> _playlists = [];
+  bool _loading = true;
+  bool _busy = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    try {
+      final lib = await getLibrary();
+      if (mounted) {
+        setState(() {
+          _playlists = lib.playlists;
+          _loading = false;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = e.toString();
+          _loading = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _createNew() async {
+    final controller = TextEditingController();
+    final title = await showDialog<String>(
+      context: context,
+      builder: (dCtx) => AlertDialog(
+        backgroundColor: YtmTheme.surfaceHigh,
+        title: const Text('New playlist'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          decoration: const InputDecoration(hintText: 'Playlist title'),
+          onSubmitted: (v) => Navigator.pop(dCtx, v.trim()),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dCtx),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dCtx, controller.text.trim()),
+            child: const Text('Create'),
+          ),
+        ],
+      ),
+    );
+    controller.dispose();
+    if (title == null || title.isEmpty || !mounted) return;
+
+    setState(() => _busy = true);
+    try {
+      await createPlaylist(title: title, videoId: widget.track.id);
+      if (mounted) {
+        AppServices.of(context).notifyLibraryChanged();
+        Navigator.pop(context);
+        widget.messenger.showSnackBar(
+          SnackBar(content: Text('Created "$title" and added ${widget.track.title}')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _busy = false);
+        widget.messenger.showSnackBar(SnackBar(content: Text('Failed: $e')));
+      }
+    }
+  }
+
+  Future<void> _addTo(CardDto card) async {
+    final pid = switch (card.target) {
+      TargetDto_Playlist(:final id) => id,
+      _ => null,
+    };
+    if (pid == null || _busy) return;
+    setState(() => _busy = true);
+    try {
+      await addToPlaylist(playlistId: pid, videoIds: [widget.track.id]);
+      if (mounted) {
+        AppServices.of(context).notifyLibraryChanged();
+        Navigator.pop(context);
+        widget.messenger.showSnackBar(
+          SnackBar(content: Text('Added to ${card.title}')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() => _busy = false);
+        widget.messenger.showSnackBar(SnackBar(content: Text('Failed: $e')));
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.of(context).size.height * 0.65,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              title: const Text(
+                'Save to playlist',
+                style: TextStyle(fontWeight: FontWeight.w700, fontSize: 17),
+              ),
+              trailing: TextButton.icon(
+                icon: const Icon(Icons.add_rounded),
+                label: const Text('New'),
+                onPressed: _busy ? null : _createNew,
+              ),
+            ),
+            const Divider(height: 1),
+            if (_loading)
+              const Padding(
+                padding: EdgeInsets.all(28),
+                child: CircularProgressIndicator(),
+              )
+            else if (_error != null)
+              Padding(
+                padding: const EdgeInsets.all(20),
+                child: Text(_error!, style: const TextStyle(color: YtmTheme.textSecondary)),
+              )
+            else if (_playlists.isEmpty)
+              const Padding(
+                padding: EdgeInsets.all(24),
+                child: Text(
+                  'No playlists yet. Tap "New" to create one.',
+                  style: TextStyle(color: YtmTheme.textSecondary),
+                ),
+              )
+            else
+              Flexible(
+                child: ListView.builder(
+                  shrinkWrap: true,
+                  itemCount: _playlists.length,
+                  itemBuilder: (_, i) {
+                    final p = _playlists[i];
+                    return ListTile(
+                      enabled: !_busy,
+                      leading: ArtworkImage(thumbs: p.thumbs, size: 46, radius: 6),
+                      title: Text(p.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                      subtitle: p.subtitle.isNotEmpty
+                          ? Text(
+                              p.subtitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(color: YtmTheme.textSecondary),
+                            )
+                          : null,
+                      onTap: () => _addTo(p),
+                    );
+                  },
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
 }

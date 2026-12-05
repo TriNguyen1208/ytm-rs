@@ -35,6 +35,7 @@ class YtmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     ),
   );
   final List<TrackDto> _tracks = [];
+  final List<TrackDto> _originalTracks = [];
   final Map<String, _CachedStream> _streamCache = {};
   final Map<String, Future<StreamUrlDto>> _inFlightResolves = {};
   int _index = -1;
@@ -42,6 +43,7 @@ class YtmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   YtmRepeatMode _repeat = YtmRepeatMode.none;
   List<SkipSegmentDto> _skipSegments = [];
   int _playGeneration = 0;
+  int _completedGeneration = -1;
 
   final ValueNotifier<TrackDto?> currentTrack = ValueNotifier(null);
   final ValueNotifier<List<TrackDto>> trackQueue = ValueNotifier([]);
@@ -82,7 +84,9 @@ class YtmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     });
     _player.playerStateStream.listen((state) {
       _broadcastState();
-      if (state.processingState == ProcessingState.completed) {
+      if (state.processingState == ProcessingState.completed &&
+          _completedGeneration != _playGeneration) {
+        _completedGeneration = _playGeneration;
         _handleTrackCompleted();
       }
     });
@@ -134,17 +138,26 @@ class YtmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   }
 
   Future<void> playTrack(TrackDto track, {List<TrackDto>? contextQueue}) async {
+    _shuffle = false;
+    shuffleEnabled.value = false;
     if (contextQueue != null && contextQueue.isNotEmpty) {
       _tracks
+        ..clear()
+        ..addAll(contextQueue);
+      _originalTracks
         ..clear()
         ..addAll(contextQueue);
       _index = _tracks.indexWhere((t) => t.id == track.id);
       if (_index < 0) {
         _tracks.insert(0, track);
+        _originalTracks.insert(0, track);
         _index = 0;
       }
     } else {
       _tracks
+        ..clear()
+        ..add(track);
+      _originalTracks
         ..clear()
         ..add(track);
       _index = 0;
@@ -154,20 +167,36 @@ class YtmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     await _loadAndPlay(_index);
   }
 
-  Future<void> playTracks(List<TrackDto> tracks, {int startIndex = 0, bool shuffle = false}) async {
+  Future<void> playTracks(
+    List<TrackDto> tracks, {
+    int? startIndex,
+    bool shuffle = false,
+  }) async {
     if (tracks.isEmpty) return;
+    _originalTracks
+      ..clear()
+      ..addAll(tracks);
     _tracks
       ..clear()
       ..addAll(tracks);
-    if (shuffle && _tracks.length > 1) {
-      final first = _tracks.removeAt(startIndex.clamp(0, _tracks.length - 1));
-      _tracks.shuffle(Random());
-      _tracks.insert(0, first);
+    if (shuffle) {
+      if (_tracks.length > 1) {
+        if (startIndex != null && startIndex >= 0 && startIndex < _tracks.length) {
+          final first = _tracks.removeAt(startIndex);
+          _tracks.shuffle(Random());
+          _tracks.insert(0, first);
+        } else {
+          // Shuffle the entire playlist so the first track is genuinely random.
+          _tracks.shuffle(Random());
+        }
+      }
       _index = 0;
       _shuffle = true;
       shuffleEnabled.value = true;
     } else {
-      _index = startIndex.clamp(0, _tracks.length - 1);
+      _index = (startIndex ?? 0).clamp(0, _tracks.length - 1);
+      _shuffle = false;
+      shuffleEnabled.value = false;
     }
     _syncQueue();
     await _loadAndPlay(_index);
@@ -175,24 +204,28 @@ class YtmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
 
   void addToQueue(TrackDto track) {
     _tracks.add(track);
+    _originalTracks.add(track);
     if (_index < 0) {
       _index = 0;
       _syncQueue();
       unawaited(_loadAndPlay(0));
     } else {
       _syncQueue();
+      _prefetchUpcoming();
     }
   }
 
   void playNext(TrackDto track) {
     final insertAt = (_index + 1).clamp(0, _tracks.length);
     _tracks.insert(insertAt, track);
+    _originalTracks.add(track);
     if (_index < 0) {
       _index = 0;
       _syncQueue();
       unawaited(_loadAndPlay(0));
     } else {
       _syncQueue();
+      _prefetchUpcoming();
     }
   }
 
@@ -202,9 +235,16 @@ class YtmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     await _loadAndPlay(_index);
   }
 
+  Future<void> retryCurrentTrack() async {
+    if (_index < 0 || _index >= _tracks.length) return;
+    _streamCache.remove(_tracks[_index].id);
+    await _loadAndPlay(_index);
+  }
+
   void removeFromQueue(int index) {
     if (index < 0 || index >= _tracks.length || index == _index) return;
-    _tracks.removeAt(index);
+    final removed = _tracks.removeAt(index);
+    _originalTracks.removeWhere((t) => t.id == removed.id);
     if (index < _index) {
       _index -= 1;
     }
@@ -214,8 +254,12 @@ class YtmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
   void toggleShuffle() {
     _shuffle = !_shuffle;
     shuffleEnabled.value = _shuffle;
-    if (_shuffle && _tracks.length > 2 && _index >= 0) {
-      final current = _tracks[_index];
+    if (_tracks.length <= 1 || _index < 0) return;
+    final current = _tracks[_index];
+    if (_shuffle) {
+      if (_originalTracks.isEmpty) {
+        _originalTracks.addAll(_tracks);
+      }
       final rest = List<TrackDto>.from(_tracks)..removeAt(_index);
       rest.shuffle(Random());
       _tracks
@@ -223,8 +267,18 @@ class YtmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
         ..add(current)
         ..addAll(rest);
       _index = 0;
-      _syncQueue();
+    } else if (_originalTracks.isNotEmpty) {
+      final restored = List<TrackDto>.from(_originalTracks);
+      final idx = restored.indexWhere((t) => t.id == current.id);
+      if (idx >= 0) {
+        _tracks
+          ..clear()
+          ..addAll(restored);
+        _index = idx;
+      }
     }
+    _syncQueue();
+    _prefetchUpcoming();
   }
 
   void cycleRepeatMode() {
@@ -261,6 +315,7 @@ class YtmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       final additions = radio.where((t) => !existing.contains(t.id)).toList();
       if (additions.isNotEmpty) {
         _tracks.addAll(additions);
+        _originalTracks.addAll(additions);
         _syncQueue();
         _prefetchUpcoming();
       }
@@ -407,6 +462,7 @@ class YtmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
 
   Future<void> _handleTrackCompleted() async {
     if (_repeat == YtmRepeatMode.one) {
+      _completedGeneration = -1;
       await _player.seek(Duration.zero);
       await _player.play();
       return;

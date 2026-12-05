@@ -16,7 +16,6 @@ class SettingsScreen extends StatefulWidget {
 
 class _SettingsScreenState extends State<SettingsScreen> {
   BigInt _cacheBytes = BigInt.zero;
-  bool _restricted = false;
   List<ChannelInfoDto> _channels = [];
 
   @override
@@ -41,13 +40,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final auth = AppServices.of(context).auth;
+    final services = AppServices.of(context);
+    final auth = services.auth;
     return Scaffold(
       appBar: AppBar(title: const Text('Settings')),
       body: ValueListenableBuilder<AccountInfoDto?>(
         valueListenable: auth.account,
         builder: (_, account, __) {
           return ListView(
+            padding: const EdgeInsets.only(bottom: 110),
             children: [
               if (account == null)
                 ListTile(
@@ -55,7 +56,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   title: const Text('Sign in with Google'),
                   subtitle: const Text('Access playlists, Liked Music, history, and Premium audio'),
                   onTap: () async {
-                    final ok = await Navigator.of(context).push<bool>(
+                    final ok = await Navigator.of(context, rootNavigator: true).push<bool>(
                       MaterialPageRoute(builder: (_) => const LoginWebViewScreen()),
                     );
                     if (ok == true) _refresh();
@@ -89,6 +90,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             onTap: () async {
                               await switchChannel(pageId: ch.pageId);
                               await auth.refreshAccount();
+                              await services.refreshSavedCollections();
+                              services.notifyLibraryChanged();
                               await _refresh();
                             },
                           ),
@@ -97,15 +100,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
               ],
               const Divider(),
-              SwitchListTile(
-                secondary: const Icon(Icons.shield_outlined),
-                title: const Text('Restricted Mode'),
-                subtitle: const Text('Hide songs marked explicit or mature'),
-                value: _restricted,
-                onChanged: (val) async {
-                  setState(() => _restricted = val);
-                  await setRestrictedMode(enabled: val);
-                },
+              ValueListenableBuilder<bool>(
+                valueListenable: services.restrictedMode,
+                builder: (_, restricted, __) => SwitchListTile(
+                  secondary: const Icon(Icons.shield_outlined),
+                  title: const Text('Restricted Mode'),
+                  subtitle: const Text('Hide songs marked explicit or mature'),
+                  value: restricted,
+                  onChanged: (val) async {
+                    services.restrictedMode.value = val;
+                    await setRestrictedMode(enabled: val);
+                  },
+                ),
               ),
               ListTile(
                 leading: const Icon(Icons.cleaning_services_outlined),
