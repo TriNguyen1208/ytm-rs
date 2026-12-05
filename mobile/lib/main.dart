@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io' show Platform;
 
 import 'package:audio_service/audio_service.dart';
@@ -31,7 +32,6 @@ Future<void> main() async {
     await initApp(dataDir: supportDir.path, language: localeTag);
 
     final auth = AuthService();
-    await auth.restoreSession();
 
     YtmAudioHandler audioHandler;
     try {
@@ -51,10 +51,6 @@ Future<void> main() async {
     }
 
     final downloadedIds = ValueNotifier<Set<String>>({});
-    try {
-      final downloaded = await getDownloadedTracks();
-      downloadedIds.value = downloaded.map((d) => d.track.id).toSet();
-    } catch (_) {}
 
     runApp(
       AppServices(
@@ -63,6 +59,15 @@ Future<void> main() async {
         downloadedIds: downloadedIds,
         child: const YtmMobileApp(),
       ),
+    );
+
+    // Hydrate account metadata and local downloads after the first frame so
+    // cold launch on iOS renders immediately without waiting on network I/O.
+    unawaited(auth.restoreSession());
+    unawaited(
+      getDownloadedTracks().then((downloaded) {
+        downloadedIds.value = downloaded.map((d) => d.track.id).toSet();
+      }).catchError((_) {}),
     );
   } catch (e, st) {
     debugPrint('Fatal startup error: $e\n$st');

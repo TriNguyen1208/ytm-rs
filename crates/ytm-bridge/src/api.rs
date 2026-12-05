@@ -564,6 +564,7 @@ pub async fn init_app(data_dir: String, language: Option<String>) -> anyhow::Res
     let http = mobile.http.clone();
     let jsc = mobile.jsc.clone();
     rt().spawn(async move {
+        let _ = api.visitor_data(false).await;
         api.ensure_visitor().await;
         if let Some(session) = api.account()
             && matches!(session.is_premium(&http).await, Ok(true))

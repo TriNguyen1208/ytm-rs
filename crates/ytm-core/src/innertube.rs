@@ -107,6 +107,56 @@ pub async fn audio_stream(http: &reqwest::Client, video_id: &str, visitor_data: 
     pick_audio(&resp, video_id, want, "visionOS")
 }
 
+/// Resolve a visionOS audio stream in a single `/player` call.
+///
+/// When `prefer_hls` is `true` (iOS `AVPlayer`), prefers the audio-only HLS media playlist
+/// (`itag 234` AAC-LC, falling back to `233` HE-AAC) from `hlsManifestUrl` so `AVPlayer`
+/// starts playback after a single ~2–5 s segment and avoids YouTube's 1 MiB progressive
+/// cutoff. Falls back immediately to progressive `adaptiveFormats` from the same response.
+pub async fn visionos_hls_or_audio(
+    http: &reqwest::Client,
+    video_id: &str,
+    visitor_data: &str,
+    prefer_hls: bool,
+    want: Want,
+) -> anyhow::Result<(Stream, bool)> {
+    let resp = player_with(http, video_id, visitor_data, &VISIONOS).await?;
+    if prefer_hls
+        && let Some(master_url) = resp["streamingData"]["hlsManifestUrl"].as_str()
+        && let Ok(master_resp) = http
+            .get(master_url)
+            .header("User-Agent", UA)
+            .timeout(std::time::Duration::from_secs(4))
+            .send()
+            .await
+        && let Ok(master_ok) = master_resp.error_for_status()
+        && let Ok(master) = master_ok.text().await
+    {
+        let formats = resp["streamingData"]["adaptiveFormats"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let aac = audio_format(formats, 140).or_else(|| audio_format(formats, 139));
+        let track = aac.and_then(|f| f["audioTrack"]["id"].as_str());
+        if let Some(media_url) = hls_audio_playlist(&master, "234", track).or_else(|| hls_audio_playlist(&master, "233", track)) {
+            let duration_ms = aac
+                .and_then(|f| f["approxDurationMs"].as_str()?.parse().ok())
+                .or_else(|| resp["videoDetails"]["lengthSeconds"].as_str()?.parse::<u64>().ok().map(|s| s * 1000))
+                .unwrap_or(0);
+            let loudness_db = loudness(&resp, aac.unwrap_or(&Value::Null));
+            log::info!("visionOS: {video_id} HLS audio playlist (fast iOS path)");
+            return Ok((
+                Stream {
+                    url: media_url,
+                    size: 0,
+                    duration_ms,
+                    loudness_db,
+                    opus: false,
+                },
+                true,
+            ));
+        }
+    }
+    pick_audio(&resp, video_id, want, "visionOS").map(|s| (s, false))
+}
+
 /// [`audio_stream`] as iOS Producer, for a Made for Kids song (see [`IOS_PRODUCER`]).
 pub async fn ios_producer_audio_stream(http: &reqwest::Client, video_id: &str, visitor_data: &str) -> anyhow::Result<Stream> {
     let resp = player_with(http, video_id, visitor_data, &IOS_PRODUCER).await?;

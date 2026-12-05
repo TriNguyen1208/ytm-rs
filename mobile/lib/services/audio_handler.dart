@@ -10,9 +10,29 @@ import 'package:ytm_mobile/src/rust/api.dart';
 
 enum YtmRepeatMode { none, all, one }
 
+class _CachedStream {
+  final StreamUrlDto dto;
+  final DateTime fetchedAt;
+
+  const _CachedStream(this.dto, this.fetchedAt);
+
+  bool get isFresh =>
+      DateTime.now().difference(fetchedAt) < const Duration(minutes: 15);
+}
+
 class YtmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
-  final AudioPlayer _player = AudioPlayer();
+  final AudioPlayer _player = AudioPlayer(
+    audioLoadConfiguration: const AudioLoadConfiguration(
+      darwinLoadControl: DarwinLoadControl(
+        automaticallyWaitsToMinimizeStalling: true,
+        preferredForwardBufferDuration: Duration(seconds: 6),
+        canUseNetworkResourcesForLiveStreamingWhilePaused: true,
+      ),
+    ),
+  );
   final List<TrackDto> _tracks = [];
+  final Map<String, _CachedStream> _streamCache = {};
+  final Map<String, Future<StreamUrlDto>> _inFlightResolves = {};
   int _index = -1;
   bool _shuffle = false;
   YtmRepeatMode _repeat = YtmRepeatMode.none;
@@ -238,9 +258,81 @@ class YtmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
       if (additions.isNotEmpty) {
         _tracks.addAll(additions);
         _syncQueue();
+        _prefetchUpcoming();
       }
     } catch (e) {
       debugPrint('radio queue error: $e');
+    }
+  }
+
+  Future<StreamUrlDto> _resolveStream(
+    String videoId, {
+    required bool preferOpus,
+    bool forceRefresh = false,
+  }) {
+    if (!forceRefresh) {
+      final cached = _streamCache[videoId];
+      if (cached != null && cached.isFresh) {
+        return Future.value(cached.dto);
+      }
+      final existing = _inFlightResolves[videoId];
+      if (existing != null) {
+        return existing;
+      }
+    } else {
+      _streamCache.remove(videoId);
+    }
+
+    final future = resolveStreamUrl(videoId: videoId, preferOpus: preferOpus)
+        .then((dto) {
+      if (_streamCache.length >= 64) {
+        _streamCache.remove(_streamCache.keys.first);
+      }
+      _streamCache[videoId] = _CachedStream(dto, DateTime.now());
+      return dto;
+    }).whenComplete(() {
+      _inFlightResolves.remove(videoId);
+    });
+    _inFlightResolves[videoId] = future;
+    return future;
+  }
+
+  void _prefetchUpcoming() {
+    if (_tracks.isEmpty || _index < 0) return;
+    final preferOpus = !kIsWeb && Platform.isAndroid;
+    for (var offset = 1; offset <= 2; offset++) {
+      var nextIdx = _index + offset;
+      if (nextIdx >= _tracks.length) {
+        if (_repeat == YtmRepeatMode.all) {
+          nextIdx %= _tracks.length;
+        } else {
+          break;
+        }
+      }
+      if (nextIdx == _index) continue;
+      final id = _tracks[nextIdx].id;
+      final cached = _streamCache[id];
+      if ((cached == null || !cached.isFresh) &&
+          !_inFlightResolves.containsKey(id)) {
+        unawaited(
+          _resolveStream(id, preferOpus: preferOpus).then((_) {}, onError: (_) {}),
+        );
+      }
+    }
+  }
+
+  Future<void> _setPlayerSource(StreamUrlDto stream) async {
+    if (stream.localPath != null && stream.localPath!.isNotEmpty) {
+      await _player.setFilePath(stream.localPath!);
+    } else {
+      await _player.setAudioSource(
+        AudioSource.uri(
+          Uri.parse(stream.url),
+          headers: {
+            if (stream.userAgent.isNotEmpty) 'User-Agent': stream.userAgent,
+          },
+        ),
+      );
     }
   }
 
@@ -256,29 +348,37 @@ class YtmAudioHandler extends BaseAudioHandler with QueueHandler, SeekHandler {
     mediaItem.add(_toMediaItem(track));
 
     try {
-      await _player.stop();
+      // Pause current track immediately without blocking URL resolution.
+      if (_player.playing) {
+        unawaited(_player.pause());
+      }
       final preferOpus = !kIsWeb && Platform.isAndroid;
-      final stream = await resolveStreamUrl(videoId: track.id, preferOpus: preferOpus);
+      final wasCached = _streamCache[track.id]?.isFresh ?? false;
+      var stream = await _resolveStream(track.id, preferOpus: preferOpus);
       if (gen != _playGeneration) return;
 
       final dur = Duration(milliseconds: stream.durationMs.toInt());
       mediaItem.add(_toMediaItem(track).copyWith(duration: dur));
 
-      if (stream.localPath != null && stream.localPath!.isNotEmpty) {
-        await _player.setFilePath(stream.localPath!);
-      } else {
-        await _player.setAudioSource(
-          AudioSource.uri(
-            Uri.parse(stream.url),
-            headers: {
-              if (stream.userAgent.isNotEmpty) 'User-Agent': stream.userAgent,
-            },
-          ),
+      try {
+        await _setPlayerSource(stream);
+      } catch (_) {
+        if (gen != _playGeneration) return;
+        if (!wasCached) rethrow;
+        // Cached URL may have expired or bound to an old network IP (Wi-Fi -> 5G):
+        // evict and retry once with a fresh resolve.
+        stream = await _resolveStream(
+          track.id,
+          preferOpus: preferOpus,
+          forceRefresh: true,
         );
+        if (gen != _playGeneration) return;
+        await _setPlayerSource(stream);
       }
       if (gen != _playGeneration) return;
 
       unawaited(_player.play());
+      _prefetchUpcoming();
       unawaited(reportPlayback(videoId: track.id).catchError((_) {}));
       unawaited(
         getSponsorblockSegments(videoId: track.id).then((segs) {
