@@ -2,6 +2,7 @@
 set -euo pipefail
 
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
+export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-15.0}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
