@@ -1,0 +1,130 @@
+name: Mobile Build (Android APK & iOS IPA)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:
+      - "crates/ytm-core/**"
+      - "crates/ytm-bridge/**"
+      - "mobile/**"
+      - "scripts/build-*.sh"
+      - ".github/workflows/mobile.yml"
+  pull_request:
+    paths:
+      - "crates/ytm-core/**"
+      - "crates/ytm-bridge/**"
+      - "mobile/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  android:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK and cargo-ndk
+        run: |
+          sdkmanager "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
+          cargo install cargo-ndk --locked
+
+      - name: Build Rust bridge for Android
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018
+        run: bash scripts/build-android.sh --rust-only
+
+      - name: Configure Android runner and build APK
+        run: |
+          bash scripts/configure-mobile-runners.sh
+          cd mobile
+          flutter pub get
+          flutter analyze --no-fatal-infos
+          flutter test
+          flutter build apk --release
+
+      - name: Stage APK artifact
+        run: |
+          mkdir -p out
+          cp mobile/build/app/outputs/flutter-apk/app-release.apk out/ytm-rs-android.apk
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: android-apk
+          path: out/ytm-rs-android.apk
+          if-no-files-found: error
+
+  ios:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios
+
+      - name: Build Rust static library for iOS
+        run: bash scripts/build-ios.sh --rust-only
+
+      - name: Build unsigned iOS IPA (for SideStore / AltStore)
+        run: bash scripts/build-ios.sh --flutter-only
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: ios-ipa
+          path: out/ytm-rs-ios-sideload.ipa
+          if-no-files-found: error
+
+  attach-mobile-release:
+    if: github.ref_type == 'tag'
+    needs: [android, ios]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: files
+          merge-multiple: true
+
+      - name: Upload mobile artifacts to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ls -la files
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" files/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" files/* --draft --title "ytm-rs ${GITHUB_REF_NAME#v}" --notes ""
+          fi

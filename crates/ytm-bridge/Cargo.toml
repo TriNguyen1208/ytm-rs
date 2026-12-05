@@ -1,0 +1,20 @@
+[package]
+name = "ytm_bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "flutter_rust_bridge bindings exposing ytm-core to Flutter (Android & iOS)"
+
+[lib]
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+ytm-core = { path = "../ytm-core" }
+flutter_rust_bridge = "=2.13.0"
+anyhow = "1.0.104"
+log = "0.4.34"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "json", "socks"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+tokio = { version = "1.53.2", features = ["rt-multi-thread", "macros", "sync", "time"] }
