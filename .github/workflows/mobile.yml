@@ -8,13 +8,14 @@ on:
       - "crates/ytm-core/**"
       - "crates/ytm-bridge/**"
       - "mobile/**"
-      - "scripts/build-*.sh"
+      - "scripts/*.sh"
       - ".github/workflows/mobile.yml"
   pull_request:
     paths:
       - "crates/ytm-core/**"
       - "crates/ytm-bridge/**"
       - "mobile/**"
+      - "scripts/*.sh"
   workflow_dispatch:
 
 permissions:

@@ -86,7 +86,15 @@ if "-force_load" not in text:
             "INFOPLIST_FILE = Runner/Info.plist;",
             'INFOPLIST_FILE = Runner/Info.plist;\n\t\t\t\tOTHER_LDFLAGS = (\n\t\t\t\t\t"$(inherited)",\n\t\t\t\t\t"-force_load",\n\t\t\t\t\t"$(PROJECT_DIR)/Runner/libytm_bridge.a",\n\t\t\t\t);',
         )
-text = text.replace("IPHONEOS_DEPLOYMENT_TARGET = 12.0;", "IPHONEOS_DEPLOYMENT_TARGET = 13.0;")
+# Prevent Xcode Release builds from dead-stripping or stripping global Rust FFI symbols
+# looked up via DynamicLibrary.process() / dlsym at runtime on iOS.
+if "DEAD_CODE_STRIPPING = NO;" not in text:
+    text = text.replace(
+        "INFOPLIST_FILE = Runner/Info.plist;",
+        'DEAD_CODE_STRIPPING = NO;\n\t\t\t\tINFOPLIST_FILE = Runner/Info.plist;\n\t\t\t\tSTRIP_INSTALLED_PRODUCT = NO;\n\t\t\t\tSTRIP_STYLE = "non-global";',
+    )
+text = text.replace("IPHONEOS_DEPLOYMENT_TARGET = 12.0;", "IPHONEOS_DEPLOYMENT_TARGET = 15.0;")
+text = text.replace("IPHONEOS_DEPLOYMENT_TARGET = 13.0;", "IPHONEOS_DEPLOYMENT_TARGET = 15.0;")
 path.write_text(text)
 PY
   fi

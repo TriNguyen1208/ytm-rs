@@ -18,43 +18,103 @@ import 'package:ytm_mobile/ui/widgets/mini_player.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await RustLib.init(
-    externalLibrary: (!kIsWeb && Platform.isIOS)
-        ? ExternalLibrary.process(iKnowHowToUseIt: true)
-        : null,
-  );
-
-  final supportDir = await getApplicationSupportDirectory();
-  final localeTag = WidgetsBinding.instance.platformDispatcher.locale.toLanguageTag();
-  await initApp(dataDir: supportDir.path, language: localeTag);
-
-  final auth = AuthService();
-  await auth.restoreSession();
-
-  final audioHandler = await AudioService.init(
-    builder: () => YtmAudioHandler(),
-    config: const AudioServiceConfig(
-      androidNotificationChannelId: 'io.github.grapedjuice.ytmrs.channel.audio',
-      androidNotificationChannelName: 'YT Music Playback',
-      androidNotificationOngoing: true,
-      androidStopForegroundOnPause: true,
-    ),
-  );
-
-  final downloadedIds = ValueNotifier<Set<String>>({});
   try {
-    final downloaded = await getDownloadedTracks();
-    downloadedIds.value = downloaded.map((d) => d.track.id).toSet();
-  } catch (_) {}
+    await RustLib.init(
+      externalLibrary: (!kIsWeb && Platform.isIOS)
+          ? ExternalLibrary.process(iKnowHowToUseIt: true)
+          : null,
+    );
 
-  runApp(
-    AppServices(
-      auth: auth,
-      audio: audioHandler,
-      downloadedIds: downloadedIds,
-      child: const YtmMobileApp(),
-    ),
-  );
+    final supportDir = await getApplicationSupportDirectory();
+    final localeTag =
+        WidgetsBinding.instance.platformDispatcher.locale.toLanguageTag();
+    await initApp(dataDir: supportDir.path, language: localeTag);
+
+    final auth = AuthService();
+    await auth.restoreSession();
+
+    YtmAudioHandler audioHandler;
+    try {
+      audioHandler = await AudioService.init(
+        builder: () => YtmAudioHandler(),
+        config: const AudioServiceConfig(
+          androidNotificationChannelId:
+              'io.github.grapedjuice.ytmrs.channel.audio',
+          androidNotificationChannelName: 'YT Music Playback',
+          androidNotificationOngoing: true,
+          androidStopForegroundOnPause: true,
+        ),
+      );
+    } catch (e) {
+      debugPrint('AudioService.init warning: $e');
+      audioHandler = YtmAudioHandler();
+    }
+
+    final downloadedIds = ValueNotifier<Set<String>>({});
+    try {
+      final downloaded = await getDownloadedTracks();
+      downloadedIds.value = downloaded.map((d) => d.track.id).toSet();
+    } catch (_) {}
+
+    runApp(
+      AppServices(
+        auth: auth,
+        audio: audioHandler,
+        downloadedIds: downloadedIds,
+        child: const YtmMobileApp(),
+      ),
+    );
+  } catch (e, st) {
+    debugPrint('Fatal startup error: $e\n$st');
+    runApp(_StartupErrorApp(error: e, stackTrace: st));
+  }
+}
+
+class _StartupErrorApp extends StatelessWidget {
+  final Object error;
+  final StackTrace stackTrace;
+
+  const _StartupErrorApp({required this.error, required this.stackTrace});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'YT Music',
+      debugShowCheckedModeBanner: false,
+      theme: YtmTheme.dark(),
+      home: Scaffold(
+        body: SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: SingleChildScrollView(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Failed to start YT Music',
+                    style: TextStyle(
+                      fontSize: 20,
+                      fontWeight: FontWeight.w700,
+                      color: YtmTheme.accent,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  SelectableText(
+                    '$error\n\n$stackTrace',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: YtmTheme.textSecondary,
+                      fontFamily: 'monospace',
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class YtmMobileApp extends StatelessWidget {
