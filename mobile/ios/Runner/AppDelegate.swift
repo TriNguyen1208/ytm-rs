@@ -30,35 +30,64 @@ import WebKit
       binaryMessenger: messenger
     )
     channel.setMethodCallHandler { call, result in
-      let store = WKWebsiteDataStore.default().httpCookieStore
-      switch call.method {
-      case "getYoutubeCookies":
-        store.getAllCookies { cookies in
-          let filtered = cookies.filter { cookie in
-            let domain = cookie.domain.lowercased()
-            return domain.contains("youtube.com") || domain.contains("google.com")
+      DispatchQueue.main.async {
+        let store = WKWebsiteDataStore.default().httpCookieStore
+        switch call.method {
+        case "getYoutubeCookies":
+          store.getAllCookies { cookies in
+            let now = Date()
+            // Keep only non-expired cookies that would actually be sent to music.youtube.com.
+            // Never mix google.com / accounts.google.com cookies, as they share names like
+            // SAPISID / SID / __Secure-3PSID with different values and break YouTube auth.
+            let matching = cookies.filter { cookie in
+              if let expires = cookie.expiresDate, expires < now {
+                return false
+              }
+              return Self.domainMatches(host: "music.youtube.com", domain: cookie.domain)
+            }
+            // Deduplicate by name, preferring the more specific host (music.youtube.com over .youtube.com).
+            var byName: [String: HTTPCookie] = [:]
+            for cookie in matching {
+              if let existing = byName[cookie.name] {
+                let existingLen = existing.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).count
+                let candidateLen = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).count
+                if candidateLen >= existingLen {
+                  byName[cookie.name] = cookie
+                }
+              } else {
+                byName[cookie.name] = cookie
+              }
+            }
+            let header = byName.values
+              .map { "\($0.name)=\($0.value)" }
+              .joined(separator: "; ")
+            result(header)
           }
-          let header = filtered
-            .map { "\($0.name)=\($0.value)" }
-            .joined(separator: "; ")
-          result(header)
-        }
-      case "clearAllCookies":
-        store.getAllCookies { cookies in
-          let group = DispatchGroup()
-          for cookie in cookies {
-            group.enter()
-            store.delete(cookie) {
-              group.leave()
+        case "clearAllCookies":
+          store.getAllCookies { cookies in
+            let group = DispatchGroup()
+            for cookie in cookies {
+              group.enter()
+              store.delete(cookie) {
+                group.leave()
+              }
+            }
+            group.notify(queue: .main) {
+              result(nil)
             }
           }
-          group.notify(queue: .main) {
-            result(nil)
-          }
+        default:
+          result(FlutterMethodNotImplemented)
         }
-      default:
-        result(FlutterMethodNotImplemented)
       }
     }
+  }
+
+  private static func domainMatches(host: String, domain: String) -> Bool {
+    let cleanDomain = domain
+      .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+      .lowercased()
+    let cleanHost = host.lowercased()
+    return !cleanDomain.isEmpty && (cleanHost == cleanDomain || cleanHost.hasSuffix(".\(cleanDomain)"))
   }
 }

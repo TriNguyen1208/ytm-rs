@@ -10,6 +10,7 @@ pub mod link;
 pub mod listenbrainz;
 pub mod locale;
 pub mod lyrics;
+pub mod lyrics_cache;
 pub mod model;
 pub mod playback;
 pub mod proxy;

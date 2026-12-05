@@ -19,6 +19,7 @@ pub use crate::stream::TrackDecoder;
 
 pub mod eq;
 pub mod limiter;
+pub mod reverb;
 pub mod spectrum;
 pub mod stereo;
 pub mod tempo;
@@ -169,6 +170,8 @@ pub struct AudioStatus {
     eq: Arc<eq::EqParams>,
     /// Crossfeed, mono and balance, after the equalizer.
     stereo: Arc<stereo::StereoParams>,
+    /// The reverb, between the equalizer and those.
+    reverb: Arc<reverb::ReverbParams>,
     /// Playback speed, applied to each song as it plays.
     speed: Arc<tempo::Speed>,
 }
@@ -654,6 +657,12 @@ impl AudioHandle {
         self.status.stereo.set(s);
     }
 
+    /// The reverb's amount, 0 (off) to 100, and its room. Takes effect at once, gliding
+    /// there.
+    pub fn set_reverb(&self, amount: u8, room: reverb::RoomSize) {
+        self.status.reverb.set(amount, room);
+    }
+
     /// Takes effect at once.
     pub fn set_speed(&self, speed: f32) {
         self.status.speed.set(speed);
@@ -1047,6 +1056,12 @@ struct Output {
     checked: Instant,
 }
 
+/// How many channels to open an output device with, given what it defaults to: stereo at
+/// most, since the system mixer spreads that across a surround device's speakers.
+fn output_channels(default: u16) -> u16 {
+    default.min(2)
+}
+
 impl Output {
     /// Doesn't open the device: the first song does. Also whether there's one to open.
     fn new(destination: Destination) -> (Self, bool) {
@@ -1054,7 +1069,7 @@ impl Output {
         let device = target(card(&destination));
         let found = device.is_some();
         let config = device.and_then(|d| d.default_output_config().ok());
-        let channels = config.as_ref().and_then(|c| std::num::NonZero::new(c.channels())).unwrap_or(std::num::NonZero::new(2).unwrap());
+        let channels = config.as_ref().and_then(|c| std::num::NonZero::new(output_channels(c.channels()))).unwrap_or(std::num::NonZero::new(2).unwrap());
         let rate = config.as_ref().and_then(|c| std::num::NonZero::new(c.sample_rate())).unwrap_or(std::num::NonZero::new(48_000).unwrap());
         let (mixer, source) = rodio::mixer::mixer(channels, rate);
         let lost = Arc::new(AtomicBool::new(false));
@@ -1248,7 +1263,28 @@ impl Output {
             log::warn!("audio: output device error: {e}");
             report();
         };
-        let sink = match DeviceSinkBuilder::from_device(device).and_then(|b| b.with_error_callback(on_error).open_sink_or_fallback()) {
+        // A device that defaults to more than two channels (a headset's virtual surround
+        // output, say) is opened as stereo: the system mixer spreads it across the speakers
+        // (#498). If that doesn't open, the device's own format does.
+        let default_channels = device.default_output_config().map(|c| c.channels()).unwrap_or(2);
+        let wanted = output_channels(default_channels);
+        let capped = wanted != default_channels;
+        let stereo_sink = if capped {
+            std::num::NonZero::new(wanted)
+                .and_then(|n| DeviceSinkBuilder::from_device(device.clone()).ok().map(|b| b.with_channels(n)))
+                .and_then(|b| b.with_error_callback(on_error.clone()).open_sink_or_fallback().ok())
+                .filter(|s| s.config().channel_count().get() == wanted)
+        } else {
+            None
+        };
+        if stereo_sink.is_some() {
+            log::info!("audio: {default_channels}-channel output device opened as stereo");
+        }
+        let opened = match stereo_sink {
+            Some(s) => Ok(s),
+            None => DeviceSinkBuilder::from_device(device).and_then(|b| b.with_error_callback(on_error).open_sink_or_fallback()),
+        };
+        let sink = match opened {
             Ok(s) => s,
             Err(e) => {
                 log::warn!("audio: couldn't open the output device: {e}");
@@ -1274,7 +1310,9 @@ impl Output {
         };
         status.latency_ms.store((buffer_ms + 10) as u32 + limiter::LOOKAHEAD_MS, Ordering::Relaxed);
         status.cast_clock.store(false, Ordering::Relaxed);
-        log::info!("audio: output device {:?} at {} Hz", id, rate);
+        // The channels and sample format say what the device got, should it sound wrong on one (#498).
+        let config = sink.config();
+        log::info!("audio: output device {:?} at {} Hz, {} channels, {}", id, rate, config.channel_count(), config.sample_format());
         self.sink = Some(sink);
         self.device = id;
         true
@@ -1638,6 +1676,8 @@ struct Bridge {
     /// Here, after the mixer, so one equalizer covers both songs in a crossfade and a
     /// new song or a seek doesn't restart it.
     eq: eq::Eq,
+    /// Likewise: the last song's tail rings on into the next, or past a seek.
+    reverb: reverb::Reverb,
     /// None on a mono device.
     stereo: Option<stereo::Stereo>,
     /// Last, after the volume, so it only acts on what would really clip.
@@ -1649,9 +1689,10 @@ impl Bridge {
         let channels = rodio::Source::channels(&source).get();
         let rate = rodio::Source::sample_rate(&source).get();
         let eq = eq::Eq::new(status.eq.clone(), rate, channels);
+        let reverb = reverb::Reverb::new(status.reverb.clone(), rate);
         let stereo = stereo.then(|| stereo::Stereo::new(status.stereo.clone(), rate));
         let limiter = limiter::Limiter::new(status.limit.clone(), rate, channels);
-        Self { inner: Some(source), slot, frame: vec![0.0; channels.max(1) as usize], at: 0, eq, stereo, limiter }
+        Self { inner: Some(source), slot, frame: vec![0.0; channels.max(1) as usize], at: 0, eq, reverb, stereo, limiter }
     }
 }
 
@@ -1663,6 +1704,10 @@ impl Iterator for Bridge {
         if channel == 0 {
             for (c, s) in self.frame.iter_mut().enumerate() {
                 *s = self.eq.process(self.inner.as_mut().and_then(Iterator::next).unwrap_or(0.0), c);
+            }
+            // The room adds to the music's peaks.
+            if self.reverb.process(&mut self.frame) {
+                self.limiter.boost();
             }
             if let Some(st) = &mut self.stereo {
                 st.process(&mut self.frame);
@@ -2568,6 +2613,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn surround_outputs_open_as_stereo() {
+        assert_eq!(output_channels(1), 1);
+        assert_eq!(output_channels(2), 2);
+        assert_eq!(output_channels(6), 2);
+        assert_eq!(output_channels(8), 2);
+    }
+
+    #[test]
     fn cast_position_accounts_for_the_burst_and_stays_at_the_seek_target_until_playback() {
         let status = AudioStatus {
             latency_ms: AtomicU32::new(8_400),
@@ -3170,7 +3223,8 @@ mod tests {
         mixer.add(rodio::buffer::SamplesBuffer::new(NonZero::new(2).unwrap(), NonZero::new(48_000).unwrap(), samples.clone()));
         let slot = Arc::new(std::sync::Mutex::new(None));
         let (eq, stereo, limiter) = (eq::Eq::new(status.eq.clone(), 48_000, 2), Some(stereo::Stereo::new(status.stereo.clone(), 48_000)), limiter::Limiter::new(status.limit.clone(), 48_000, 2));
-        let bridge = Bridge { inner: Some(source), slot: slot.clone(), frame: vec![0.0; 2], at: 0, eq, stereo, limiter };
+        let reverb = reverb::Reverb::new(status.reverb.clone(), 48_000);
+        let bridge = Bridge { inner: Some(source), slot: slot.clone(), frame: vec![0.0; 2], at: 0, eq, reverb, stereo, limiter };
         let (mut eq, mut limiter) = (eq::Eq::new(status.eq.clone(), 48_000, 2), limiter::Limiter::new(status.limit.clone(), 48_000, 2));
         let want = samples.iter().enumerate().map(|(n, s)| limiter.process(eq.process(*s, n % 2), n % 2));
         assert!(bridge.take(samples.len()).map(f32::to_bits).eq(want.map(f32::to_bits)));

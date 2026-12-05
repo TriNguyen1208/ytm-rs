@@ -180,6 +180,10 @@ pub struct Card {
     pub round: bool,
     /// Artists named in the subtitle; clicking one opens their page.
     pub links: Vec<Link>,
+    /// A song card's album, from its menu: the card's own text doesn't name it, so its
+    /// song doesn't have it (an album without a name would show blank wherever it went).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -249,6 +253,8 @@ pub struct Collection {
     pub is_album: bool,
     /// Album's playlist ID for saving it to the account library.
     pub save_id: Option<String>,
+    /// The list's own mix, which its Radio button plays (see `ytm::radio`).
+    pub mix: Option<String>,
     pub title: String,
     pub subtitle: String,
     /// Album artists / playlist owner named in the subtitle, clickable.
@@ -336,6 +342,66 @@ impl Collection {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtistReleaseSource {
+    pub browse_id: String,
+    pub params: String,
+    pub continuation: Option<String>,
+    pub single: bool,
+}
+
+pub type ArtistReleasePage = (Vec<Card>, Option<String>);
+
+pub enum ArtistReleaseLoad {
+    Ready(ArtistReleaseSource),
+    Loading(ArtistReleaseSource),
+    Failed(ArtistReleaseSource),
+    Exhausted,
+}
+
+pub struct ArtistReleaseShelf {
+    pub title: String,
+    pub cards: Vec<Card>,
+    pub load: ArtistReleaseLoad,
+}
+
+impl ArtistReleaseShelf {
+    pub fn start(&mut self) -> Option<ArtistReleaseSource> {
+        let source = match &self.load {
+            ArtistReleaseLoad::Ready(source) | ArtistReleaseLoad::Failed(source) => source.clone(),
+            _ => return None,
+        };
+        self.load = ArtistReleaseLoad::Loading(source.clone());
+        Some(source)
+    }
+
+    pub fn finish(&mut self, page: Option<ArtistReleasePage>, artist: &Link) {
+        let ArtistReleaseLoad::Loading(source) = &self.load else { return };
+        let Some((cards, next)) = page else {
+            self.load = ArtistReleaseLoad::Failed(source.clone());
+            return;
+        };
+        let mut seen: std::collections::HashSet<String> = self
+            .cards
+            .iter()
+            .filter_map(|c| match &c.target {
+                Target::Album(id) => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        self.cards.extend(
+            cards
+                .into_iter()
+                .filter(|c| matches!(&c.target, Target::Album(id) if seen.insert(id.clone())))
+                .map(|c| crate::ytm::artist_release_card(c, artist, source.single)),
+        );
+        self.load = match next {
+            Some(next) => ArtistReleaseLoad::Ready(ArtistReleaseSource { continuation: Some(next), ..source.clone() }),
+            None => ArtistReleaseLoad::Exhausted,
+        };
+    }
+}
+
 pub struct ArtistPage {
     pub id: String,
     pub name: String,
@@ -345,13 +411,15 @@ pub struct ArtistPage {
     pub subscribed: bool,
     /// What subscribing takes; it isn't always the page's id.
     pub channel_id: Option<String>,
+    /// The artist's own mix, which its Radio button plays (see `ytm::radio`).
+    pub mix: Option<String>,
     /// When it was asked for: a subscribe change answered since outranks `subscribed`.
     pub asked: std::time::Instant,
     pub description: Option<String>,
     pub top: Vec<Track>,
     /// "Top songs" playlist behind the shelf's Show all button.
     pub top_playlist: Option<String>,
-    pub albums: Vec<Card>,
+    pub releases: Vec<ArtistReleaseShelf>,
     pub videos: Vec<Card>,
     /// Their songs in your library ("From your library"); signed in only.
     pub library: Vec<Card>,

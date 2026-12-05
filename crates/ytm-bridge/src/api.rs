@@ -496,7 +496,7 @@ fn to_artist(a: ArtistPage) -> ArtistPageDto {
         description: a.description,
         top_songs: a.top.into_iter().map(to_track).collect(),
         top_playlist: a.top_playlist,
-        albums: a.albums.into_iter().map(to_card).collect(),
+        albums: a.releases.into_iter().flat_map(|s| s.cards).map(to_card).collect(),
         videos: a.videos.into_iter().map(to_card).collect(),
         library: a.library.into_iter().map(to_card).collect(),
         playlists: a.playlists.into_iter().map(to_card).collect(),
@@ -843,7 +843,7 @@ pub async fn resolve_link(text_or_url: String) -> anyhow::Result<Option<Resolved
         return Ok(None);
     };
     match parsed {
-        ytm_core::link::Link::Song { id, list } => Ok(Some(ResolvedLinkDto::Song { id, list })),
+        ytm_core::link::Link::Song { id, list, .. } => Ok(Some(ResolvedLinkDto::Song { id, list })),
         ytm_core::link::Link::Page(Target::Album(id)) => Ok(Some(ResolvedLinkDto::Album { id })),
         ytm_core::link::Link::Page(Target::Playlist(id)) => Ok(Some(ResolvedLinkDto::Playlist { id })),
         ytm_core::link::Link::Page(Target::Artist(id)) => Ok(Some(ResolvedLinkDto::Artist { id })),
@@ -935,7 +935,7 @@ pub async fn get_radio_queue(video_id: String) -> anyhow::Result<Vec<TrackDto>> 
     let c = core()?.clone();
     let auth = c.api.account().is_some();
     run_on_rt(async move {
-        let tracks = ytm::radio(&c.api, &video_id, auth, 25).await?;
+        let tracks = ytm::radio(&c.api, &video_id, None, auth, 25).await?;
         Ok(tracks.into_iter().map(to_track).collect())
     })
     .await
