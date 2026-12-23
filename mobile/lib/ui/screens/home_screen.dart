@@ -90,11 +90,16 @@ class _HomeScreenState extends State<HomeScreen> {
     final auth = AppServices.of(context).auth;
     return Scaffold(
       appBar: AppBar(
-        title: const Row(
+        title: Row(
           children: [
-            Icon(Icons.play_circle_filled_rounded, color: YtmTheme.accent, size: 28),
-            SizedBox(width: 8),
-            Text('YT Music', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 21)),
+            Image.asset(
+              'assets/icon.png',
+              width: 28,
+              height: 28,
+              filterQuality: FilterQuality.none,
+            ),
+            const SizedBox(width: 8),
+            const Text('Aeri', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 21)),
           ],
         ),
         actions: [

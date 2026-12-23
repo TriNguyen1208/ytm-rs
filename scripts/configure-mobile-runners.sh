@@ -46,7 +46,8 @@ import pathlib, plistlib, sys
 path = pathlib.Path(sys.argv[1])
 with path.open("rb") as f:
     data = plistlib.load(f)
-data["CFBundleDisplayName"] = "YT Music"
+data["CFBundleDisplayName"] = "Aeri"
+data["CFBundleName"] = "Aeri"
 modes = list(data.get("UIBackgroundModes", []))
 if "audio" not in modes:
     modes.append("audio")

@@ -15,8 +15,11 @@ class SearchScreen extends StatefulWidget {
 
 class _SearchScreenState extends State<SearchScreen> {
   final TextEditingController _controller = TextEditingController();
+  final FocusNode _focusNode = FocusNode();
   final ScrollController _scroll = ScrollController();
   Timer? _debounce;
+  bool _isFocused = false;
+  bool _wasFocusedBeforeTap = false;
 
   SearchFilterDto _filter = SearchFilterDto.songs;
   SuggestionsDto? _suggestions;
@@ -38,13 +41,25 @@ class _SearchScreenState extends State<SearchScreen> {
   @override
   void initState() {
     super.initState();
+    _focusNode.addListener(_onFocusChange);
     _scroll.addListener(_onScroll);
     _fetchSuggestions('');
+  }
+
+  void _onFocusChange() {
+    if (!mounted) return;
+    setState(() => _isFocused = _focusNode.hasFocus);
+  }
+
+  void _dismissKeyboard() {
+    _focusNode.unfocus();
   }
 
   @override
   void dispose() {
     _debounce?.cancel();
+    _focusNode.removeListener(_onFocusChange);
+    _focusNode.dispose();
     _controller.dispose();
     _scroll.dispose();
     super.dispose();
@@ -108,7 +123,7 @@ class _SearchScreenState extends State<SearchScreen> {
       }
     } catch (_) {}
 
-    if (mounted) FocusScope.of(context).unfocus();
+    if (mounted) _dismissKeyboard();
     setState(() {
       _searching = true;
       _error = null;
@@ -157,41 +172,86 @@ class _SearchScreenState extends State<SearchScreen> {
     return Scaffold(
       appBar: AppBar(
         titleSpacing: 12,
-        title: TextField(
-          controller: _controller,
-          textInputAction: TextInputAction.search,
-          decoration: InputDecoration(
-            hintText: 'Search songs, albums, artists, or paste link',
-            hintStyle: const TextStyle(color: YtmTheme.textSecondary, fontSize: 15),
-            filled: true,
-            fillColor: YtmTheme.surfaceHigh,
-            contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-            border: OutlineInputBorder(
-              borderRadius: BorderRadius.circular(24),
-              borderSide: BorderSide.none,
+        title: Row(
+          children: [
+            Expanded(
+              child: Listener(
+                onPointerDown: (_) {
+                  _wasFocusedBeforeTap = _focusNode.hasFocus;
+                },
+                child: TextField(
+                  controller: _controller,
+                  focusNode: _focusNode,
+                  textInputAction: TextInputAction.search,
+                  onTapOutside: (_) => _dismissKeyboard(),
+                  onTap: () {
+                    // Tapping the empty search bar a second time dismisses the keyboard.
+                    if (_wasFocusedBeforeTap && _controller.text.isEmpty) {
+                      _dismissKeyboard();
+                    }
+                  },
+                  decoration: InputDecoration(
+                    hintText: 'Search songs, albums, artists, or paste link',
+                    hintStyle: const TextStyle(color: YtmTheme.textSecondary, fontSize: 15),
+                    filled: true,
+                    fillColor: YtmTheme.surfaceHigh,
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(24),
+                      borderSide: BorderSide.none,
+                    ),
+                    prefixIcon: IconButton(
+                      tooltip: _isFocused ? 'Hide keyboard' : 'Search',
+                      icon: Icon(
+                        _isFocused ? Icons.keyboard_hide_rounded : Icons.search_rounded,
+                        color: YtmTheme.textSecondary,
+                      ),
+                      onPressed: () {
+                        if (_isFocused) {
+                          _dismissKeyboard();
+                        } else {
+                          _focusNode.requestFocus();
+                        }
+                      },
+                    ),
+                    suffixIcon: _controller.text.isNotEmpty || _results != null
+                        ? IconButton(
+                            tooltip: 'Clear',
+                            icon: const Icon(Icons.close_rounded, color: YtmTheme.textSecondary),
+                            onPressed: () {
+                              _controller.clear();
+                              setState(() {
+                                _results = null;
+                                _error = null;
+                              });
+                              _fetchSuggestions('');
+                            },
+                          )
+                        : null,
+                  ),
+                  onChanged: (v) {
+                    setState(() {
+                      if (_results != null) _results = null;
+                    });
+                    _onQueryChanged(v);
+                  },
+                  onSubmitted: _submitSearch,
+                ),
+              ),
             ),
-            prefixIcon: const Icon(Icons.search_rounded, color: YtmTheme.textSecondary),
-            suffixIcon: _controller.text.isNotEmpty || _results != null
-                ? IconButton(
-                    icon: const Icon(Icons.close_rounded, color: YtmTheme.textSecondary),
-                    onPressed: () {
-                      _controller.clear();
-                      setState(() {
-                        _results = null;
-                        _error = null;
-                      });
-                      _fetchSuggestions('');
-                    },
-                  )
-                : null,
-          ),
-          onChanged: (v) {
-            setState(() {
-              if (_results != null) _results = null;
-            });
-            _onQueryChanged(v);
-          },
-          onSubmitted: _submitSearch,
+            if (_isFocused) ...[
+              const SizedBox(width: 4),
+              TextButton(
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  minimumSize: const Size(0, 40),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: _dismissKeyboard,
+                child: const Text('Cancel'),
+              ),
+            ],
+          ],
         ),
       ),
       body: Column(
@@ -225,13 +285,21 @@ class _SearchScreenState extends State<SearchScreen> {
 
   Widget _buildContent() {
     if (_searching) {
-      return const Center(child: CircularProgressIndicator());
+      return GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: _dismissKeyboard,
+        child: const Center(child: CircularProgressIndicator()),
+      );
     }
     if (_error != null) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Text(_error!, textAlign: TextAlign.center, style: const TextStyle(color: YtmTheme.textSecondary)),
+      return GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: _dismissKeyboard,
+        child: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Text(_error!, textAlign: TextAlign.center, style: const TextStyle(color: YtmTheme.textSecondary)),
+          ),
         ),
       );
     }
@@ -241,6 +309,7 @@ class _SearchScreenState extends State<SearchScreen> {
       if (results.tracks.isNotEmpty) {
         return ListView.builder(
           controller: _scroll,
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
           padding: const EdgeInsets.only(bottom: 110),
           itemCount: results.tracks.length + (_loadingMore ? 1 : 0),
           itemBuilder: (_, i) {
@@ -249,10 +318,13 @@ class _SearchScreenState extends State<SearchScreen> {
             }
             return TrackTile(
               track: results.tracks[i],
-              onTap: () => AppServices.of(context).audio.playTrack(
-                    results.tracks[i],
-                    contextQueue: results.tracks,
-                  ),
+              onTap: () {
+                _dismissKeyboard();
+                AppServices.of(context).audio.playTrack(
+                      results.tracks[i],
+                      contextQueue: results.tracks,
+                    );
+              },
             );
           },
         );
@@ -260,6 +332,7 @@ class _SearchScreenState extends State<SearchScreen> {
       if (results.cards.isNotEmpty) {
         return ListView.builder(
           controller: _scroll,
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
           padding: const EdgeInsets.only(bottom: 110),
           itemCount: results.cards.length + (_loadingMore ? 1 : 0),
           itemBuilder: (_, i) {
@@ -273,18 +346,32 @@ class _SearchScreenState extends State<SearchScreen> {
               subtitle: card.subtitle.isNotEmpty
                   ? Text(card.subtitle, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: YtmTheme.textSecondary))
                   : null,
-              onTap: () => navigateToTarget(context, card.target),
+              onTap: () {
+                _dismissKeyboard();
+                navigateToTarget(context, card.target);
+              },
             );
           },
         );
       }
-      return const Center(child: Text('No results', style: TextStyle(color: YtmTheme.textSecondary)));
+      return GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: _dismissKeyboard,
+        child: const Center(child: Text('No results', style: TextStyle(color: YtmTheme.textSecondary))),
+      );
     }
 
     final sug = _suggestions;
-    if (sug == null) return const SizedBox.shrink();
+    if (sug == null) {
+      return GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: _dismissKeyboard,
+        child: const SizedBox.expand(),
+      );
+    }
 
     return ListView(
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       padding: const EdgeInsets.only(bottom: 110),
       children: [
         for (final hit in sug.hits)
@@ -292,7 +379,10 @@ class _SearchScreenState extends State<SearchScreen> {
             leading: ArtworkImage(thumbs: hit.thumbs, size: 48, radius: 6, round: hit.round),
             title: Text(hit.title, maxLines: 1, overflow: TextOverflow.ellipsis),
             subtitle: Text(hit.subtitle, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: YtmTheme.textSecondary)),
-            onTap: () => navigateToTarget(context, hit.target),
+            onTap: () {
+              _dismissKeyboard();
+              navigateToTarget(context, hit.target);
+            },
           ),
         for (final s in sug.suggestions)
           ListTile(
@@ -311,6 +401,7 @@ class _SearchScreenState extends State<SearchScreen> {
                   )
                 : null,
             onTap: () {
+              _dismissKeyboard();
               _controller.text = s.text;
               _submitSearch(s.text);
             },

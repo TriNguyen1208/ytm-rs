@@ -40,7 +40,7 @@ Future<void> main() async {
         config: const AudioServiceConfig(
           androidNotificationChannelId:
               'io.github.grapedjuice.ytmrs.channel.audio',
-          androidNotificationChannelName: 'YT Music Playback',
+          androidNotificationChannelName: 'Aeri Playback',
           androidNotificationOngoing: true,
           androidStopForegroundOnPause: true,
         ),
@@ -100,7 +100,7 @@ class _StartupErrorApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'YT Music',
+      title: 'Aeri',
       debugShowCheckedModeBanner: false,
       theme: YtmTheme.dark(),
       home: Scaffold(
@@ -112,7 +112,7 @@ class _StartupErrorApp extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   const Text(
-                    'Failed to start YT Music',
+                    'Failed to start Aeri',
                     style: TextStyle(
                       fontSize: 20,
                       fontWeight: FontWeight.w700,
@@ -146,7 +146,7 @@ class YtmMobileApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'YT Music',
+      title: 'Aeri',
       debugShowCheckedModeBanner: false,
       theme: YtmTheme.dark(),
       home: MobileShell(key: shellKey),
@@ -212,6 +212,7 @@ class MobileShellState extends State<MobileShell> {
             NavigationBar(
               selectedIndex: _tab,
               onDestinationSelected: (i) {
+                FocusManager.instance.primaryFocus?.unfocus();
                 if (i == _tab) {
                   _navKeys[i].currentState?.popUntil((r) => r.isFirst);
                 } else {
