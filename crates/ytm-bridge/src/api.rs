@@ -463,7 +463,7 @@ fn to_shelf(s: Shelf) -> ShelfDto {
             cards: cards.into_iter().map(to_card).collect(),
             tracks: Vec::new(),
         },
-        ShelfKind::Songs { tracks, rows } => ShelfDto {
+        ShelfKind::Songs { tracks, rows, .. } => ShelfDto {
             title: s.title,
             strapline: s.strapline,
             strap_thumb: s.strap_thumb,
@@ -588,7 +588,7 @@ pub async fn init_app(data_dir: String, language: Option<String>) -> anyhow::Res
                 log::info!("initial cookie rotation skipped/failed: {e:#}");
             }
             if matches!(session.is_premium(&http).await, Ok(true)) {
-                let _ = jsc.warm(&http).await;
+                let _ = jsc.warm(&http, ytm_core::jsc::Script::Web).await;
             }
         }
         const ROTATE_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
@@ -620,7 +620,7 @@ pub async fn set_google_cookies(cookie_header: String) -> anyhow::Result<Account
             let jsc = c.jsc.clone();
             let http = c.http.clone();
             tokio::spawn(async move {
-                let _ = jsc.warm(&http).await;
+                let _ = jsc.warm(&http, ytm_core::jsc::Script::Web).await;
             });
         }
         Ok(AccountInfoDto {
@@ -685,7 +685,7 @@ pub async fn get_home(params: Option<String>) -> anyhow::Result<HomeFeedDto> {
     let c = core()?.clone();
     let auth = c.api.account().is_some();
     run_on_rt(async move {
-        let page = ytm::home(&c.api, params.as_deref(), auth).await?;
+        let page = ytm::home(&c.api, params.as_deref(), auth, false).await?;
         Ok(HomeFeedDto {
             chips: page.chips.into_iter().map(to_chip).collect(),
             shelves: page.shelves.into_iter().map(to_shelf).collect(),
@@ -699,7 +699,7 @@ pub async fn get_home_more(token: String) -> anyhow::Result<HomeFeedDto> {
     let c = core()?.clone();
     let auth = c.api.account().is_some();
     run_on_rt(async move {
-        let page = ytm::home_more(&c.api, &token, auth).await?;
+        let page = ytm::home_more(&c.api, &token, auth, false).await?;
         Ok(HomeFeedDto {
             chips: page.chips.into_iter().map(to_chip).collect(),
             shelves: page.shelves.into_iter().map(to_shelf).collect(),
@@ -899,7 +899,11 @@ pub async fn resolve_link(text_or_url: String) -> anyhow::Result<Option<Resolved
             })
             .await
         }
-        ytm_core::link::Link::Jam(_) => Ok(None),
+        ytm_core::link::Link::Jam(_)
+        | ytm_core::link::Link::SongArtist { .. }
+        | ytm_core::link::Link::Theme(_)
+        | ytm_core::link::Link::Elsewhere(_)
+        | ytm_core::link::Link::SpotifyPlaylist(_) => Ok(None),
     }
 }
 
@@ -1004,7 +1008,7 @@ pub async fn translate_lyrics(
     run_on_rt(async move {
         let extras = c
             .translate
-            .extras(&cache_key, &lines, lang.as_deref(), &target_lang)
+            .extras(&cache_key, &lines, lang.as_deref(), &target_lang, true)
             .await
             .unwrap_or_default();
         Ok(LyricsTranslationDto {
@@ -1086,7 +1090,7 @@ pub async fn report_playback(video_id: String) -> anyhow::Result<()> {
         return Ok(());
     }
     run_on_rt(async move {
-        let sts = c.jsc.player(&c.http).await.ok().map(|p| p.sts);
+        let sts = c.jsc.player(&c.http, ytm_core::jsc::Script::Web).await.ok().map(|p| p.sts);
         let _ = ytm::report_play(&c.api, &video_id, sts).await?;
         Ok(())
     })

@@ -8,7 +8,7 @@
 
 mod transport;
 
-pub(crate) use transport::unpack_audio;
+pub(crate) use transport::{AccessUnit, unpack_audio, unpack_video};
 
 use std::num::NonZero;
 use std::ops::Range;
@@ -23,33 +23,7 @@ use symphonia::default::codecs::AacDecoder;
 
 use crate::stream::StreamReader;
 
-pub(crate) struct MediaPlaylist {
-    pub segments: Vec<(f64, String)>,
-    pub duration: f64,
-}
-
-pub(crate) fn media_playlist(base: &reqwest::Url, text: &str) -> anyhow::Result<MediaPlaylist> {
-    let mut segments = Vec::new();
-    let mut duration = 0.0;
-    let mut pending = None;
-    for line in text.lines().map(str::trim) {
-        if let Some(value) = line.strip_prefix("#EXTINF:") {
-            anyhow::ensure!(pending.is_none(), "HLS duration has no segment");
-            let seconds = value.split(',').next().unwrap_or_default().trim().parse::<f64>()?;
-            anyhow::ensure!(seconds.is_finite() && seconds >= 0.0, "invalid HLS segment duration");
-            pending = Some(seconds);
-        } else if !line.starts_with('#') && !line.is_empty() {
-            let seconds = pending.take().ok_or_else(|| anyhow::anyhow!("HLS segment has no duration"))?;
-            let url = base.join(line)?;
-            anyhow::ensure!(matches!(url.scheme(), "http" | "https"), "unsupported HLS segment URL");
-            segments.push((duration, url.into()));
-            duration += seconds;
-        }
-    }
-    anyhow::ensure!(pending.is_none(), "HLS duration has no segment");
-    anyhow::ensure!(duration.is_finite() && duration > 0.0, "empty HLS audio playlist");
-    Ok(MediaPlaylist { segments, duration })
-}
+pub(crate) use ytm_core::innertube::media_playlist;
 
 pub(crate) async fn safari_playlist(http: &reqwest::Client, url: &str, ua: &str) -> anyhow::Result<(Vec<(f64, String)>, u64)> {
     let response = http.get(url).header("User-Agent", ua).timeout(Duration::from_secs(8))
@@ -375,7 +349,7 @@ mod tests {
         let session = webmusic::Session::load(&dir).expect("a saved YouTube session");
         let http = proxy::http();
         for video_id in ["at-CzwFMJ7Y", "piSqk_okurY"] {
-            let meta = ytdlp::resolve(&http, &dir, &session.cookie, video_id, ytdlp::Format::SafariHls).await.unwrap();
+            let meta = ytdlp::resolve(&http, &dir, &session.cookie, video_id, ytdlp::Format::SafariHls, &|| false).await.unwrap();
             let (segments, duration_ms) = safari_playlist(&http, &meta.url, &meta.user_agent).await.unwrap();
             let (starts, urls) = segments.into_iter().unzip();
             let shared = stream::Shared::segmented(starts, duration_ms, None, false);

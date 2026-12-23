@@ -325,6 +325,32 @@ pub fn webview_proxy(b: WebViewBuilder<'_>, unbound: bool) -> WebViewBuilder<'_>
     b
 }
 
+/// The sign-in process's menu bar: an Edit menu, so the standard editing shortcuts reach
+/// the page, and ⌘W to close the window. Kept alive by the caller for as long as it runs.
+#[cfg(target_os = "macos")]
+fn edit_menu() -> Option<tray_icon::menu::Menu> {
+    use tray_icon::menu::{Menu, PredefinedMenuItem as Item, Submenu};
+    // macOS titles the first menu with the app's name, whatever it's given.
+    let app = Submenu::with_items("", true, &[&Item::close_window(None)]).ok()?;
+    let edit = Submenu::with_items(
+        crate::tr!("login-menu-edit"),
+        true,
+        &[
+            &Item::undo(None),
+            &Item::redo(None),
+            &Item::separator(),
+            &Item::cut(None),
+            &Item::copy(None),
+            &Item::paste(None),
+            &Item::select_all(None),
+        ],
+    )
+    .ok()?;
+    let menu = Menu::with_items(&[&app, &edit]).ok()?;
+    menu.init_for_nsapp();
+    Some(menu)
+}
+
 fn run(site: Site, profile_dir: PathBuf) -> anyhow::Result<Outcome> {
     let mut event_loop = EventLoopBuilder::<()>::with_user_event().build();
 
@@ -332,6 +358,10 @@ fn run(site: Site, profile_dir: PathBuf) -> anyhow::Result<Outcome> {
         .with_title(site.title())
         .with_inner_size(tao::dpi::LogicalSize::new(480.0, 720.0))
         .build(&event_loop)?;
+    // macOS hands ⌘V, ⌘C, ⌘X, ⌘A and ⌘Z to a web view only through the app's Edit
+    // menu, and this process had none, so an email or password couldn't be pasted.
+    #[cfg(target_os = "macos")]
+    let _menu = edit_menu();
 
     let proxy = event_loop.create_proxy();
     #[cfg(target_os = "macos")]

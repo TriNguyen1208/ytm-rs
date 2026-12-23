@@ -11,6 +11,7 @@ server/node_modules/
 .playwright-cli/
 target-bisect/
 result
+/.wrangler/
 
 # Flutter / Mobile build artifacts
 mobile/.dart_tool/
@@ -26,4 +27,3 @@ mobile/ios/Flutter/Flutter.framework
 mobile/ios/Flutter/Flutter.podspec
 mobile/ios/Flutter/ephemeral/
 mobile/ios/Runner/libytm_bridge.a
-

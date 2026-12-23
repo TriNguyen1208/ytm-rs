@@ -1,16 +1,59 @@
-//! Links to YouTube Music and YouTube, pasted into the app.
+//! Links to YouTube Music and YouTube, pasted into the app, to a jam or a shared theme,
+//! and to songs on other music services (`elsewhere`).
 
 use crate::model::Target;
+
+/// What a link to another music service names.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ElsewhereItem {
+    SpotifyTrack(String),
+    SpotifyAlbum(String),
+    /// `country`: the store the link is from, as ids can differ between them.
+    AppleSong { id: String, country: String },
+    AppleAlbum { id: String, country: String },
+    Shazam(String),
+    TikTokVideo { user: String, id: String },
+    /// A TikTok sound, by the name in its link: its page doesn't say more without a browser.
+    TikTokSound(String),
+    /// A short link, which only says what it stands for when it's asked.
+    Short(String),
+}
+
+impl ElsewhereItem {
+    pub fn album(&self) -> bool {
+        matches!(self, Self::SpotifyAlbum(_) | Self::AppleAlbum { .. })
+    }
+}
+
+/// The app's own URL schemes: its name, and the one it had before.
+pub const SCHEMES: [&str; 2] = ["aeri", "ytm-rs"];
+/// The website's page that share links go to, and where it was before.
+const JAM_PAGES: [&str; 2] = ["aerimusic.app/jam", "grapedjuice.github.io/ytm-rs/jam"];
+
+/// Whether a link's scheme (any case) is one of the app's own.
+pub fn own_scheme(scheme: &str) -> bool {
+    SCHEMES.iter().any(|s| scheme.eq_ignore_ascii_case(s))
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Link {
     /// A song or video, perhaps as one of a playlist's; `start`: the seconds in it starts at.
     Song { id: String, list: Option<String>, start: Option<u32> },
     Page(Target),
+    /// An artist credited without a profile on an album row. Resolve it from that song.
+    /// `ask`: which click this is (`App::open_link` numbers them), so an answer to an
+    /// earlier click on the same credit isn't taken for this one's.
+    SongArtist { video_id: String, name: String, ask: u64 },
     /// Only YouTube Music knows what this address stands for (`ytm::resolve`).
     Resolve(String),
     /// A jam's code.
     Jam(String),
+    /// A shared theme's id (`themes_site::theme_link`).
+    Theme(String),
+    /// A song or album on another music service, found on YouTube Music by its details.
+    Elsewhere(ElsewhereItem),
+    /// A Spotify playlist's id, for the transfer.
+    SpotifyPlaylist(String),
 }
 
 /// Room codes: no 0/O, 1/I/L, so they survive being read out loud.
@@ -25,12 +68,12 @@ pub fn normalize_jam_code(code: &str) -> Option<String> {
     (key.len() == JAM_CODE_LEN && key.chars().all(|ch| JAM_ALPHABET.contains(ch))).then(|| key.to_owned())
 }
 
-/// The room code in a jam link: `ytm-rs://jam/CODE[/]` or `https://grapedjuice.github.io/ytm-rs/jam/?c=CODE`.
+/// The room code in a jam link: `aeri://jam/CODE[/]` (or `ytm-rs://`) or the https share link with `?c=CODE`.
 pub fn parse_jam(arg: &str) -> Option<String> {
     let arg = arg.trim().trim_matches('"');
     let (scheme, rest) = arg.split_once("://")?;
     let rest = rest.split('#').next().unwrap_or("");
-    if scheme.eq_ignore_ascii_case("ytm-rs") {
+    if own_scheme(scheme) {
         let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
         let path = path.trim_end_matches('/');
         let (host, code) = path.split_once('/').unwrap_or((path, ""));
@@ -46,12 +89,145 @@ pub fn parse_jam(arg: &str) -> Option<String> {
         let (path, query) = rest.split_once('?')?;
         let lower = path.to_ascii_lowercase();
         let path = lower.trim_end_matches('/').trim_end_matches("/index.html");
-        if path != "grapedjuice.github.io/ytm-rs/jam" {
+        if !JAM_PAGES.contains(&path) {
             return None;
         }
         return jam_query_param(query, "c").and_then(normalize_jam_code);
     }
     None
+}
+
+pub fn valid_theme_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    let plain = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    let device = matches!(id, "con" | "prn" | "aux" | "nul")
+        || (b.len() == 4 && (id.starts_with("com") || id.starts_with("lpt")) && b[3].is_ascii_digit());
+    (3..=40).contains(&b.len())
+        && plain(b[0])
+        && plain(b[b.len() - 1])
+        && b.iter().all(|&c| plain(c) || c == b'-')
+        && !device
+}
+
+fn theme_link(word: &str) -> Option<String> {
+    const SITE: &str = "https://themes.aerimusic.app";
+    #[cfg(test)]
+    let base: Option<&str> = Some("https://themes.example");
+    #[cfg(not(test))]
+    let base: Option<&str> = {
+        static URL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        URL.get_or_init(|| {
+            std::env::var("YTM_THEMES_URL")
+                .ok()
+                .map(|u| u.trim().trim_end_matches('/').to_owned())
+                .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+        })
+        .as_deref()
+    };
+    let word = word.trim().trim_matches('"');
+    let (scheme, rest) = word.split_once("://")?;
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    let (host, path) = rest.split_once('/')?;
+    let id = if own_scheme(scheme) {
+        host.eq_ignore_ascii_case("theme").then_some(path)?
+    } else {
+        let ours = [Some(SITE), base]
+            .iter()
+            .flatten()
+            .filter_map(|b| b.split_once("://"))
+            .any(|(s, h)| scheme.eq_ignore_ascii_case(s) && host.eq_ignore_ascii_case(h));
+        ours.then_some(path)?.strip_prefix("theme/")?
+    };
+    let id = id.strip_suffix('/').unwrap_or(id);
+    valid_theme_id(id).then(|| id.to_owned())
+}
+
+/// The link in `host`, `path` and `query` (`link::parse` has checked the scheme and
+/// dropped "www." and "m." from the host), if it's one of these services'.
+pub fn parse_elsewhere(host: &str, path: &str, query: &str) -> Option<Link> {
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    let param = |name: &str| query.split('&').find_map(|p| p.strip_prefix(name)?.strip_prefix('='));
+    let item = match host {
+        "open.spotify.com" => {
+            let parts: Vec<&str> = parts.into_iter().filter(|p| !p.starts_with("intl-") && *p != "embed").collect();
+            match parts[..] {
+                ["track", id] if spotify_id(id) => ElsewhereItem::SpotifyTrack(id.to_owned()),
+                ["album", id] if spotify_id(id) => ElsewhereItem::SpotifyAlbum(id.to_owned()),
+                ["playlist", id] if spotify_id(id) => return Some(Link::SpotifyPlaylist(id.to_owned())),
+                _ => return None,
+            }
+        }
+        "spotify.link" => match parts[..] {
+            [code] if short_code(code) => ElsewhereItem::Short(format!("https://spotify.link/{code}")),
+            _ => return None,
+        },
+        "music.apple.com" | "geo.music.apple.com" => {
+            let (country, rest) = match parts.split_first() {
+                Some((cc, rest)) if cc.len() == 2 && cc.bytes().all(|b| b.is_ascii_alphabetic()) => (cc.to_ascii_lowercase(), rest),
+                _ => ("us".to_owned(), &parts[..]),
+            };
+            let id = rest.last().filter(|id| digits(id) && rest.len() <= 3)?.to_string();
+            match *rest.first()? {
+                "song" => ElsewhereItem::AppleSong { id, country },
+                "album" => match param("i").filter(|i| digits(i)) {
+                    Some(song) => ElsewhereItem::AppleSong { id: song.to_owned(), country },
+                    None => ElsewhereItem::AppleAlbum { id, country },
+                },
+                _ => return None,
+            }
+        }
+        "shazam.com" => {
+            let rest = match parts.split_first() {
+                Some((lang, rest)) if !matches!(*lang, "song" | "track") && lang.len() <= 5 && lang.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-') => rest,
+                _ => &parts[..],
+            };
+            match rest {
+                [kind, id, ..] if matches!(*kind, "song" | "track") && digits(id) => ElsewhereItem::Shazam((*id).to_owned()),
+                _ => return None,
+            }
+        }
+        "tiktok.com" => match parts[..] {
+            [user, "video", id] if user.strip_prefix('@').is_some_and(handle) && digits(id) => {
+                ElsewhereItem::TikTokVideo { user: user[1..].to_owned(), id: id.to_owned() }
+            }
+            ["music", slug] => ElsewhereItem::TikTokSound(sound_name(slug)?),
+            ["t", code] if short_code(code) => ElsewhereItem::Short(format!("https://www.tiktok.com/t/{code}/")),
+            _ => return None,
+        },
+        "vm.tiktok.com" | "vt.tiktok.com" => match parts[..] {
+            [code] if short_code(code) => ElsewhereItem::Short(format!("https://{host}/{code}/")),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(Link::Elsewhere(item))
+}
+
+fn digits(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 20 && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn spotify_id(s: &str) -> bool {
+    s.len() == 22 && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn short_code(s: &str) -> bool {
+    (4..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn handle(s: &str) -> bool {
+    (1..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+}
+
+fn sound_name(slug: &str) -> Option<String> {
+    let (name, id) = slug.rsplit_once('-')?;
+    if !digits(id) {
+        return None;
+    }
+    let (name, _) = url::form_urlencoded::parse(name.as_bytes()).next()?;
+    let name = name.replace('-', " ");
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!name.is_empty()).then_some(name)
 }
 
 fn jam_query_param<'a>(query: &'a str, name: &str) -> Option<&'a str> {
@@ -77,6 +253,9 @@ fn parse_one(word: &str) -> Option<Link> {
     if let Some(code) = parse_jam(word) {
         return Some(Link::Jam(code));
     }
+    if let Some(id) = theme_link(word) {
+        return Some(Link::Theme(id));
+    }
     let rest = match word.split_once("://") {
         Some((scheme, rest)) => (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")).then_some(rest)?,
         None => word,
@@ -86,6 +265,9 @@ fn parse_one(word: &str) -> Option<Link> {
     let (host, path) = address.split_once('/')?;
     let host = host.to_ascii_lowercase();
     let host = host.strip_prefix("www.").or(host.strip_prefix("m.")).unwrap_or(&host);
+    if let Some(link) = parse_elsewhere(host, path, query) {
+        return Some(link);
+    }
     let mut path = path.split('/');
     let (first, second) = (path.next()?, path.next().unwrap_or(""));
     let param = |name: &str| query.split('&').find_map(|p| p.strip_prefix(name)?.strip_prefix('='));
@@ -220,8 +402,23 @@ mod tests {
 
     #[test]
     fn jams() {
+        assert_eq!(parse("aeri://jam/ABC234"), Some(Link::Jam("ABC234".into())));
+        assert_eq!(parse("join me: https://aerimusic.app/jam/?c=abc234."), Some(Link::Jam("ABC234".into())));
         assert_eq!(parse("ytm-rs://jam/ABC234"), Some(Link::Jam("ABC234".into())));
         assert_eq!(parse("https://grapedjuice.github.io/ytm-rs/jam/?c=abc234"), Some(Link::Jam("ABC234".into())));
+    }
+
+    #[test]
+    fn themes() {
+        let theme = |id: &str| Some(Link::Theme(id.into()));
+        assert_eq!(parse("aeri://theme/midnight-drive"), theme("midnight-drive"));
+        assert_eq!(parse("ytm-rs://theme/midnight-drive"), theme("midnight-drive"));
+        assert_eq!(parse("try this one: <https://themes.example/theme/midnight-drive?ref=share>."), theme("midnight-drive"));
+        for other in ["aeri://theme/Midnight", "aeri://show", "ytm-rs://theme/Midnight", "ytm-rs://theme/../x", "ytm-rs://show", "ytm-rs://room/ABC234", "https://evil.example/theme/midnight-drive"] {
+            assert_eq!(parse(other), None, "{other}");
+        }
+        // A jam's link is still a jam's.
+        assert_eq!(parse("ytm-rs://jam/ABC234"), Some(Link::Jam("ABC234".into())));
     }
 
     #[cfg(feature = "egui")]
